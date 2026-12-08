@@ -10,7 +10,7 @@
 [![OpenAI](https://img.shields.io/badge/Protocol-OpenAI-412991.svg?style=flat-square&logo=openai&logoColor=white)](https://platform.openai.com/)
 [![OpenAI Responses](https://img.shields.io/badge/Protocol-OpenAI%20Responses-412991.svg?style=flat-square)](https://platform.openai.com/docs/api-reference/responses)
 [![Anthropic](https://img.shields.io/badge/Protocol-Anthropic%20Claude-D97706.svg?style=flat-square&logo=anthropic&logoColor=white)](https://docs.anthropic.com/)
-[![Tests](https://img.shields.io/badge/tests-162%20passed-brightgreen.svg?style=flat-square)]()
+[![Tests](https://img.shields.io/badge/tests-166%20passed-brightgreen.svg?style=flat-square)]()
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · [Core Features](#core-features) · [Architecture](#system-architecture) · [Quick Start](#quick-start) · [Claude Code Integration](#claude-code-integration) · [Quota Dashboard](#terminal-quota-dashboard)
 
@@ -59,7 +59,7 @@ CNB provides verified organizations with 500 to 1,166 AI Credits and 1,600 compu
 | **v5.2 HA Self-Healing** | Zero static credentials & auto-registration | Workspace boots with ephemeral `CNB_TOKEN`, POSTs its new subdomain to `/ops/register`, and auto-reloads Nginx upstream configurations in ~2m 13s. |
 | **Dormancy Watchdog** | Anti-idle cron fail-safe | External probe detects pipeline dormancy caused by inactive repositories and issues automated OpenAPI startup triggers. |
 | **Streaming Tool Calls** | Faithful incremental function calling | Reassembles streaming `input_json_delta` chunks and aggregates non-streaming `tool_calls` structures transparently. |
-| **Dynamic Model Discovery** | Autonomous upstream model tracking | Automatically sniffs the actual model identifier from completion responses (e.g. `deepseek-v4.1-flash`) and advertises it in `/v1/models`. |
+| **Dynamic Model Discovery** | Sniffed names + WorkBuddy static catalog | Sniffs the actual upstream model from completion responses (first in `/v1/models`) and fills the list from a WorkBuddy / WorkBuddy-AI catalog with context, output, effort and modality metadata. |
 | **Terminal Quota Monitor** | Instant resource audit from CLI | Bundled `cnb2api-quota` CLI displays ANSI bar meters for AI credits, development core-hours, and CI compute quotas. |
 | **HTTP Quota Endpoint** | `GET /quota` for dashboards | Authenticated, short-cached normalized quota snapshot; upstream errors are classified and never leaked verbatim. |
 
@@ -196,6 +196,9 @@ npm run quota
 | `CNB_REPO_SLUG` | Built-in | Format `org/repo` targeting upstream routing. Populated by CNB. |
 | `PROXY_MODELS` | `deepseek-v4.1-flash,glm-5.3-flash,kimi-k3` | Initial fallback model list until dynamic discovery detects upstream models. |
 | `PROXY_MODELS_STATE` | `models-state.json` | Path where discovered model names persist across restarts. |
+| `PROXY_MODELS_PROVIDER` | `workbuddy` | Static catalog to merge: `workbuddy` (China) or `workbuddy-ai` (international). |
+| `PROXY_MODELS_CATALOG` | `1` | `1`=merge catalog with sniffed models; `strict`=sniffed only when available; `0`=no catalog. |
+| `PROXY_MODELS_CATALOG_FILE` | None | JSON file with local plugin model entries to add/override the built-in catalog. |
 | `PROXY_PORT` | `9001` | Local listening port for the proxy service. |
 | `PROXY_UPSTREAM_TIMEOUT_MS`| `15000` | Upstream connection and first-byte timeout in milliseconds. |
 | `PROXY_IDLE_TIMEOUT_MS` | `300000` | Inactivity watchdog timeout for long-lived streams. |
@@ -240,8 +243,8 @@ npm run quota
 
 ## Frequently Asked Questions
 
-**Why does the model list initially include GLM or Kimi?**  
-The `/v1/models` endpoint uses autonomous model discovery. The upstream CNB gateway lacks a standalone model catalog API, so the proxy sniffs actual model names from completion headers. The static fallback list ensures standard client dropdowns function immediately on first start.
+**Why does the model list include GLM or Kimi?**  
+The upstream CNB gateway has no model-list API. Sniffed models from completion responses come first; the rest come from a static catalog modeled after the WorkBuddy / WorkBuddy-AI provider lists, with known context/output/effort/modality metadata. Unknown capabilities are omitted, never guessed. Use `PROXY_MODELS_PROVIDER=workbuddy-ai` for the international catalog, `PROXY_MODELS_CATALOG=strict` to advertise only sniffed models, or `PROXY_MODELS_CATALOG_FILE` to load a local plugin catalog.
 
 **Are streaming tool calls and multi-turn functions supported?**  
 Yes. In streaming mode, partial `input_json_delta` chunks are assembled into complete JSON arguments. In non-streaming mode, standard OpenAI `tool_calls` payloads are emitted.

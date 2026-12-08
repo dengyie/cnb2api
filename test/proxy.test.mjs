@@ -212,7 +212,8 @@ test('models: 响应嗅探真实上游模型名后 /v1/models 返回它', async 
   const m = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/models`, { headers: { Authorization: `Bearer ${KEY}` } });
   const mj = await m.json();
   const ids = mj.data.map((d) => d.id);
-  assert.deepEqual(ids, ['mock-model'], 'once sniffed, only the real upstream model should be advertised');
+  assert.equal(ids[0], 'mock-model', 'sniffed model must come first');
+  assert.ok(ids.includes('deepseek-v4.1-flash'), 'static WorkBuddy catalog should fill the list');
 });
 
 test('models: 流式响应同样触发嗅探', async () => {

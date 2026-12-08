@@ -9,6 +9,21 @@ const positiveInt = (raw, fallback) => {
 // 0 是合法值（例如关闭 ping）；其余负值/非法值回退默认。
 const nonNegativeInt = (raw, fallback) => (raw === '0' ? 0 : positiveInt(raw, fallback));
 
+// 模型目录覆盖文件：可选，数组或 {models:[...]}；非法内容直接拒绝启动。
+function loadCatalogFile() {
+  const file = process.env.PROXY_MODELS_CATALOG_FILE;
+  if (!file) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const list = Array.isArray(parsed) ? parsed : parsed?.models;
+    if (!Array.isArray(list)) throw new Error('must be an array or {"models":[...]}');
+    return list;
+  } catch (e) {
+    console.error(`[config] PROXY_MODELS_CATALOG_FILE=${file} is invalid: ${String(e.message || e)}`);
+    process.exit(1);
+  }
+}
+
 // 模型能力元数据：内联 JSON 或文件二选一；非法内容直接拒绝启动。
 function loadModelMeta() {
   const file = process.env.PROXY_MODEL_META_FILE;
@@ -41,6 +56,11 @@ export const config = {
   // Where the sniffed-model registry is persisted (survives a workspace hot
   // restart). Relative paths resolve against the process CWD (the run dir).
   modelsStatePath: process.env.PROXY_MODELS_STATE || 'models-state.json',
+  // 静态目录：参照 WorkBuddy/OpenCode 插件的两个 provider；嗅探到的真实模型优先。
+  modelsProvider: process.env.PROXY_MODELS_PROVIDER === 'workbuddy-ai' ? 'workbuddy-ai' : 'workbuddy',
+  // 1=目录+嗅探合并（默认）；strict=有嗅探时只给嗅探；0=完全不注入目录。
+  modelsCatalog: process.env.PROXY_MODELS_CATALOG || '1',
+  modelsCatalogFile: loadCatalogFile(),
   maxBodyBytes: 4 * 1024 * 1024,
   upstreamTimeoutMs: Number(process.env.PROXY_UPSTREAM_TIMEOUT_MS || 15_000), // connect + first byte
   idleTimeoutMs: Number(process.env.PROXY_IDLE_TIMEOUT_MS || 300_000),        // per-stream idle cap (reset each chunk)

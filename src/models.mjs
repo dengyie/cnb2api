@@ -15,6 +15,9 @@ import fs from 'node:fs';
 import { config } from './config.mjs';
 import { log } from './log.mjs';
 import { normalizeModelMeta, stripModelSuffix, advertiseModelId } from './context-usage.mjs';
+import { catalogIds, catalogMeta, configureCatalog } from './models-catalog.mjs';
+
+configureCatalog(config.modelsCatalogFile);
 
 /** @type {{id:string, context_window?:number, max_output_tokens?:number, reasoning_efforts?:string[], source?:string, observedAt?:string}[]} */
 let observed = [];
@@ -119,20 +122,35 @@ export function list() {
   return observed.length ? observed.map((r) => r.id) : [...config.models];
 }
 
+// 广告列表：嗅探到的真实模型优先，随后合并静态目录与 PROXY_MODELS。
+// strict=有嗅探时只暴露真实模型；0=完全不注入目录（旧行为）。
+function advertisedIds() {
+  const observedIds = observed.map((r) => r.id);
+  if (!config.modelsCatalog || config.modelsCatalog === '0') {
+    return observedIds.length ? observedIds : [...config.models];
+  }
+  if (config.modelsCatalog === 'strict' && observedIds.length) return observedIds;
+  return [...new Set([...observedIds, ...catalogIds(config.modelsProvider), ...config.models])];
+}
+
 // 带能力字段的列表：非标准字段为附加字段，旧客户端忽略即可。
 export function listWithMeta() {
   ensureLoaded();
-  const ids = observed.length ? observed.map((r) => r.id) : [...config.models];
-  return ids.map((id) => {
-    const meta = metaFor(id);
+  return advertisedIds().map((id) => {
+    const catalog = catalogMeta(id, config.modelsProvider);
+    const live = metaFor(id); // config / upstream 嗅探值优先于静态目录
+    const meta = { ...catalog, ...live };
     return {
       id: advertiseModelId(id, config.model1mSuffix && meta.context_window >= 1_000_000),
       object: 'model',
       owned_by: 'cnb',
+      ...(meta.name ? { name: meta.name } : {}),
       ...(meta.context_window ? { context_window: meta.context_window } : {}),
       ...(meta.max_output_tokens ? { max_output_tokens: meta.max_output_tokens } : {}),
       ...(meta.reasoning_efforts?.length ? { reasoning_efforts: meta.reasoning_efforts } : {}),
+      ...(meta.input_modalities?.length ? { input_modalities: meta.input_modalities } : {}),
       ...(meta.source ? { meta_source: meta.source } : {}),
+      ...(meta.note ? { note: meta.note } : {}),
     };
   });
 }
@@ -142,6 +160,9 @@ export function snapshot() {
   ensureLoaded();
   return {
     source: observed.length ? 'upstream' : 'configured',
+    provider: config.modelsProvider,
+    catalog: config.modelsCatalog === '0' ? [] : catalogIds(config.modelsProvider),
+    advertised: advertisedIds(),
     observed: observed.map((r) => r.id),
     fallback: [...config.models],
     models: observed.map((r) => ({ ...r })),

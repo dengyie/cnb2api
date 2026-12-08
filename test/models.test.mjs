@@ -92,6 +92,55 @@ test('旧字符串状态文件仍可加载', () => {
   rmSync(legacy, { force: true });
 });
 
+test('静态目录：国内 provider 提供完整模型列表与已知能力', async () => {
+  const { catalogIds, catalogMeta } = await import('../src/models-catalog.mjs');
+  const ids = catalogIds('workbuddy');
+  for (const id of ['auto', 'hy4-preview', 'deepseek-v4.1-flash', 'glm-5.3-flash', 'kimi-k3']) {
+    assert.ok(ids.includes(id), `missing ${id}`);
+  }
+  const flash = catalogMeta('deepseek-v4.1-flash', 'workbuddy');
+  assert.equal(flash.context_window, 1_000_000);
+  assert.equal(flash.max_output_tokens, 128_000);
+  assert.ok(flash.reasoning_efforts.includes('none'));
+  assert.deepEqual(flash.input_modalities, ['text', 'image']);
+  assert.deepEqual(catalogMeta('glm-5.3', 'workbuddy-ai').input_modalities, ['text']);
+});
+
+test('PROXY_MODELS_PROVIDER=workbuddy-ai 切换目录', () => {
+  const script = `import('${new URL('../src/models.mjs', import.meta.url).pathname}').then((m)=>process.stdout.write('RESULT' + JSON.stringify(m.listWithMeta().map(x=>x.id)) + '\\n'))`;
+  const r = spawnSync(process.execPath, ['-e', script], {
+    env: { ...process.env, PROXY_MODELS_PROVIDER: 'workbuddy-ai' }, encoding: 'utf8',
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('RESULT')).slice('RESULT'.length));
+  assert.ok(out.includes('gpt-5.5'));
+  assert.ok(!out.includes('hy4-preview'), 'China-only catalog entries must not leak');
+});
+
+test('PROXY_MODELS_CATALOG=strict 只暴露嗅探到的模型', () => {
+  const script = `import('${new URL('../src/models.mjs', import.meta.url).pathname}').then((m)=>process.stdout.write('RESULT' + JSON.stringify(m.listWithMeta().map(x=>x.id)) + '\\n'))`;
+  const r = spawnSync(process.execPath, ['-e', script], {
+    env: { ...process.env, PROXY_MODELS_CATALOG: 'strict' }, encoding: 'utf8',
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('RESULT')).slice('RESULT'.length));
+  assert.deepEqual(out, ['deepseek-v4.1-flash', 'glm-5.3-flash']);
+});
+
+test('PROXY_MODELS_CATALOG_FILE 注入本地插件目录', () => {
+  const file = join(tmpdir(), `cnb2api-catalog-${process.pid}.json`);
+  writeFileSync(file, JSON.stringify([{ id: 'local-hy', name: 'Local HY', context_window: 65536, input_modalities: ['text'] }]));
+  const script = `import('${new URL('../src/models.mjs', import.meta.url).pathname}').then((m)=>process.stdout.write('RESULT' + JSON.stringify(m.listWithMeta().find(x=>x.id==='local-hy')) + '\\n'))`;
+  const r = spawnSync(process.execPath, ['-e', script], {
+    env: { ...process.env, PROXY_MODELS_CATALOG_FILE: file }, encoding: 'utf8',
+  });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('RESULT')).slice('RESULT'.length));
+  assert.equal(out.context_window, 65536);
+  assert.equal(out.meta_source, 'catalog_file');
+  rmSync(file, { force: true });
+});
+
 test('PROXY_MODEL_1M_SUFFIX=1 广告 [1m]，但 metaFor 按基础 ID 命中', () => {
   const script = `import('${new URL('../src/models.mjs', import.meta.url).pathname}').then((m)=>process.stdout.write('RESULT' + JSON.stringify({ids:m.listWithMeta().map(x=>x.id),meta:m.metaFor('deepseek-v4.1-flash[1m]')}) + '\\n'))`;
   const r = spawnSync(process.execPath, ['-e', script], {

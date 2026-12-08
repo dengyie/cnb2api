@@ -24,6 +24,7 @@ src/
 ├── auth.mjs     Bearer key check (timing-safe) + sliding-window fail limiter
 ├── sse.mjs      SSE event parsing + non-stream aggregation
 ├── models.mjs   passive model-name registry (sniffed from responses, disk-persisted)
+├── models-catalog.mjs  static WorkBuddy / WorkBuddy-AI catalog + optional local override
 ├── neutralize.mjs  outbound neutralizer: fingerprint rewrites + fallback shapes
 ├── thinking.mjs thinking-toggle policy: strip by default, budgeted pass-through on opt-in
 ├── proxy.mjs    upstream forwarding: AbortSignal timeout + two-way cancel
@@ -90,10 +91,20 @@ gateway echoes on every completion. `models.mjs` therefore **sniffs passively**:
 `proxy.mjs` calls `observe(j.model)` on streamed chunks and on the non-stream
 aggregate, and the registry keeps first-seen order, dedups, and atomically
 persists to `PROXY_MODELS_STATE` (`writeFileSync` to `.tmp` + `renameSync`) so a
-workspace hot-restart keeps history. `/v1/models` returns the sniffed names, and
-only falls back to the frozen `PROXY_MODELS` list while nothing has been sniffed
-yet. There is deliberately **no startup probe** — we never spend credits on a
-liveness request. Cost: zero.
+workspace hot-restart keeps history. Sniffed names always come first.
+
+`/v1/models` then merges a static catalog modeled after the WorkBuddy /
+WorkBuddy-AI provider lists from `opencode-workbuddy-auth` (`models-catalog.mjs`):
+`auto` / `hy4-preview` / `deepseek-v4.1-flash` / `glm-5.3` / `kimi-k3` / …
+for the China provider, or `default` / `gpt-5.5` / `gemini-3.1-pro` / … for
+`PROXY_MODELS_PROVIDER=workbuddy-ai`. Known capabilities (`context_window`,
+`max_output_tokens`, `reasoning_efforts`, `input_modalities`, display name) are
+exposed as additive fields; unknown values are omitted rather than invented.
+Configured (`PROXY_MODEL_META`) and sniffed metadata override catalog values,
+and `PROXY_MODELS_CATALOG_FILE` can inject a local plugin's JSON catalog.
+`PROXY_MODELS_CATALOG=strict` keeps the old "sniffed only" behavior and `0`
+disables catalog injection entirely. There is deliberately **no startup probe**
+— we never spend credits on a liveness request. Cost: zero.
 
 ### Outbound neutralizer (code 11128)
 

@@ -10,7 +10,7 @@
 [![OpenAI](https://img.shields.io/badge/Protocol-OpenAI-412991.svg?style=flat-square&logo=openai&logoColor=white)](https://platform.openai.com/)
 [![OpenAI Responses](https://img.shields.io/badge/Protocol-OpenAI%20Responses-412991.svg?style=flat-square)](https://platform.openai.com/docs/api-reference/responses)
 [![Anthropic](https://img.shields.io/badge/Protocol-Anthropic%20Claude-D97706.svg?style=flat-square&logo=anthropic&logoColor=white)](https://docs.anthropic.com/)
-[![Tests](https://img.shields.io/badge/tests-162%20passed-brightgreen.svg?style=flat-square)]()
+[![Tests](https://img.shields.io/badge/tests-166%20passed-brightgreen.svg?style=flat-square)]()
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · [核心特性](#核心特性) · [系统架构](#系统架构与自愈全景) · [快速上手](#快速上手) · [Claude Code 直连](#claude-code-直连集成) · [终端看板](#终端额度看板)
 
@@ -59,7 +59,7 @@ CNB 官方每月向每个认证组织免费赠送 500 至 1,166 点 AI Credits �
 | **v5.2 自愈架构** | 动态域名自动跟随与零凭据保留 | 工作区启动时读取临时 `CNB_TOKEN`，将新子域名上报至 `/ops/register`，Nginx 自动热加载 upstream（约 2 分 13 秒恢复）。 |
 | **防休眠看门狗** | 应对 CI 平台定时任务休眠 | 外部独立看门狗脚本监控公网端点，检测到平台休眠时自动调用 OpenAPI 唤醒工作区。 |
 | **原生工具调用** | 忠实还原流式函数调用协议 | 毫秒级重组流式 `input_json_delta` 分片，非流式模式下精准聚合输出标准 `tool_calls`。 |
-| **动态模型自发现** | 自适应追踪上游网关模型代号 | 从上游补全响应中实时嗅探并持久化真实模型标识（如 `deepseek-v4.1-flash`），动态注册至 `/v1/models`。 |
+| **动态模型自发现** | 嗅探真实模型 + WorkBuddy 静态目录 | 从上游补全响应中嗅探真实模型标识并置于 `/v1/models` 首位，其余由 WorkBuddy / WorkBuddy-AI 目录补齐，附带上下文、输出、强度与模态元数据。 |
 | **终端额度看板** | 命令行即时审计多维资源消耗 | 随包附带 `cnb2api-quota` CLI，以彩色 ANSI 进度条直观呈现 AI Credits、开发核时与 CI 算力配额。 |
 | **HTTP 额度端点** | `GET /quota` 对接监控面板 | 带鉴权、短缓存的规范化额度快照；上游错误只回安全分类，绝不透传原始报文。 |
 
@@ -196,6 +196,9 @@ npm run quota
 | `CNB_REPO_SLUG` | 平台内置 | 上游目标路由格式 `org/repo`，由平台流水线自动填充。 |
 | `PROXY_MODELS` | `deepseek-v4.1-flash,glm-5.3-flash,kimi-k3` | 初始兜底模型列表，在尚未嗅探到真实上游标识前用于 `/v1/models`。 |
 | `PROXY_MODELS_STATE` | `models-state.json` | 已发现模型名称的持久化存储路径，支持跨工作区重启保留。 |
+| `PROXY_MODELS_PROVIDER` | `workbuddy` | 合并的静态目录：`workbuddy`（国内）或 `workbuddy-ai`（国际）。 |
+| `PROXY_MODELS_CATALOG` | `1` | `1`=目录与嗅探合并；`strict`=有嗅探时只给嗅探；`0`=不注入目录。 |
+| `PROXY_MODELS_CATALOG_FILE` | 无 | 本地插件模型目录 JSON 文件，用于补充或覆盖内置目录。 |
 | `PROXY_PORT` | `9001` | 反代网关本地监听端口。 |
 | `PROXY_UPSTREAM_TIMEOUT_MS`| `15000` | 上游建立连接与首字节响应超时时间（毫秒）。 |
 | `PROXY_IDLE_TIMEOUT_MS` | `300000` | 长连接流式事件空闲超时看门狗阈值（毫秒）。 |
@@ -240,8 +243,8 @@ npm run quota
 
 ## 常见问题解答
 
-**为什么初始模型列表包含 GLM 与 Kimi？**  
-`/v1/models` 端点采用自主动态嗅探机制。由于上游网关未提供独立的模型列表查询接口，反代通过嗅探每次补全响应中的实际模型名称动态沉淀。初始兜底列表旨在确保各类客户端在首次连接时可正常列出备选项。
+**为什么模型列表包含 GLM 与 Kimi？**  
+上游 CNB 网关没有模型列表接口。补全响应中嗅探到的真实模型会排在 `/v1/models` 首位，其余由参照 WorkBuddy / WorkBuddy-AI 插件整理的静态目录补齐，并附带已知的上下文、输出、强度与模态元数据；未知能力一律省略而非猜测。可用 `PROXY_MODELS_PROVIDER=workbuddy-ai` 切换国际目录，`PROXY_MODELS_CATALOG=strict` 只暴露嗅探到的模型，或用 `PROXY_MODELS_CATALOG_FILE` 加载本地插件目录。
 
 **原生工具调用与流式 Function Calling 是否得到支持？**  
 全面支持。流式模式下支持 `input_json_delta` 分片的实时还原与组装；非流式模式下精确返回标准的 OpenAI `tool_calls` 结构体。
