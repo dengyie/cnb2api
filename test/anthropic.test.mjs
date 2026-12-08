@@ -49,7 +49,7 @@ test('请求转换：assistant tool_use → tool_calls，user tool_result → ro
   assert.deepEqual(out.messages[2], { role: 'tool', tool_call_id: 'toolu_1', content: 'sunny 20C' });
 });
 
-test('请求转换：thinking 块丢弃、image 占位、stop_sequences/temperature 透传', () => {
+test('请求转换：无签名 thinking 丢弃、image 真实转发、stop_sequences/temperature 透传', () => {
   const out = fromAnthropicRequest({
     max_tokens: 50,
     temperature: 0.2,
@@ -63,8 +63,11 @@ test('请求转换：thinking 块丢弃、image 占位、stop_sequences/temperat
   assert.equal(out.temperature, 0.2);
   assert.equal(out.top_p, 0.9);
   assert.deepEqual(out.stop, ['END']);
-  assert.equal(out.messages[0].content, 'ok'); // thinking 不进 OpenAI
-  assert.match(out.messages[1].content, /^\[image: data:image\/png;base64,<4 base64 chars>\]\n?what\?$/);
+  assert.equal(out.messages[0].content, 'ok'); // 无签名 thinking 不进 OpenAI
+  assert.deepEqual(out.messages[1].content, [
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+    { type: 'text', text: 'what?' },
+  ]);
 });
 
 test('请求转换：带签名 thinking 块保留 reasoning 与 extra_fields，无签名仍丢弃', () => {
@@ -179,7 +182,7 @@ test('请求转换：tool_result 对象形态 content 降级为 JSON 字符串�
   assert.equal(out.messages[0].content, '{"stdout":"ok","code":0}');
 });
 
-test('请求转换：messages 内 system 角色按序透传（真机 claude code 会话实测场景）', () => {
+test('请求转换：messages 内 system 上提到顶层（magpie withSystemOnTop）', () => {
   const out = fromAnthropicRequest({
     max_tokens: 50,
     system: 'top-level',
@@ -188,10 +191,9 @@ test('请求转换：messages 内 system 角色按序透传（真机 claude code
       { role: 'user', content: 'hi' },
     ],
   });
-  // 顶级 system 在前，内联 system 保持原位透传，上游按序消费
+  // 内联 system 合并进首条 system，避免上游对中途 system 报 11128/400。
   assert.deepEqual(out.messages, [
-    { role: 'system', content: 'top-level' },
-    { role: 'system', content: 'inline system' },
+    { role: 'system', content: 'top-level\ninline system' },
     { role: 'user', content: 'hi' },
   ]);
 });
@@ -297,7 +299,8 @@ test('请求转换：显式开启 CNB2API_ALLOW_THINKING 后 thinking 映射透�
     messages: [{ role: 'user', content: 'hi' }],
   }, { allowThinking: true });
   assert.equal(big.reasoning_effort, 'high');
-  assert.equal(big.max_tokens, 36095);
+  // budget 先按 max_tokens-1024 截顶（magpie 规则），再落入 32k 安全下限。
+  assert.equal(big.max_tokens, 32768);
   // 无效预算 → medium 兜底
   const badBudget = fromAnthropicRequest({
     max_tokens: 4096,
@@ -637,4 +640,68 @@ test('E2E 请求校验：messages 缺失 → 400 Anthropic error envelope', asyn
   const body = await res.json();
   assert.equal(body.type, 'error');
   assert.equal(body.error.type, 'invalid_request_error');
+});
+
+test('保真：文本文档真实提取、工具配对补齐、stub tools 与工具 ID 安全化', () => {
+  const out = fromAnthropicRequest({
+    max_tokens: 128,
+    messages: [
+      { role: 'user', content: [
+        { type: 'document', source: { type: 'text', data: 'real doc text' } },
+        { type: 'text', text: 'summarize' },
+      ] },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'bad id/1', name: 'Write', input: {} }] },
+      { role: 'user', content: 'next' },
+    ],
+  });
+  assert.equal(out.messages[0].content, 'real doc textsummarize');
+  assert.match(out.messages[1].tool_calls[0].id, /^mp_/);
+  assert.equal(out.messages[2].tool_call_id, out.messages[1].tool_calls[0].id, '补齐的合成结果与调用 ID 一致');
+  assert.match(out.messages[2].content, /unavailable/);
+  assert.equal(out.tools[0].function.name, 'Write', '历史有工具调用但无 tools → stub');
+  assert.equal(out.tool_choice, 'none');
+});
+
+test('响应保真：usage 明细、stop_sequence、redacted thinking 与工具 ID/参数兜底', () => {
+  const idMap = new Map([['mp_abc', 'unsafe id']]);
+  const out = toAnthropicResponse({
+    choices: [{
+      message: {
+        extra_fields: { reasoning_detail: { content_signature: 'sealed-1', sealed: true } },
+        tool_calls: [{ id: 'mp_abc', function: { name: 'Write', arguments: '' } }],
+      },
+      finish_reason: 'model_context_window_exceeded',
+    }],
+    usage: {
+      prompt_tokens: 10, completion_tokens: 5,
+      prompt_tokens_details: { cache_read_tokens: 4, cache_creation_tokens: 3 },
+      output_tokens_details: { thinking_tokens: 2 },
+    },
+  }, { requestId: 'x', idMap, stopSequence: 'END', usageDetails: true });
+  assert.deepEqual(out.content[0], { type: 'redacted_thinking', data: 'sealed-1' });
+  assert.equal(out.content[1].type, 'tool_use');
+  assert.equal(out.content[1].id, 'unsafe id');
+  assert.deepEqual(out.content[1].input, {});
+  assert.equal(out.stop_reason, 'max_tokens');
+  assert.equal(out.stop_sequence, 'END');
+  assert.equal(out.usage.cache_read_input_tokens, 4);
+  assert.equal(out.usage.cache_creation_input_tokens, 3);
+  assert.equal(out.usage.output_tokens_details.thinking_tokens, 2);
+});
+
+test('流式保真：ping 只在 message_start 后产生，error 为安全 envelope，工具无参数补 {}', () => {
+  const s = new AnthropicStream({ requestId: 'p' });
+  assert.deepEqual(s.ping(), []);
+  assert.deepEqual(s.error(500, { error: { message: 'secret detail' } }), []);
+  s.feed({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', function: { name: 'f' } }] } }] });
+  const pings = s.ping();
+  assert.equal(pings.length, 1);
+  const err = s.error(500, { error: { message: 'secret detail' } });
+  assert.equal(err[0].event, 'error');
+  assert.equal(JSON.parse(err[0].data).error.type, 'api_error');
+  const events = s.end();
+  const jsonArg = events.filter((e) => e.event === 'content_block_delta')
+    .map((e) => JSON.parse(e.data)).filter((d) => d.delta.type === 'input_json_delta')
+    .map((d) => d.delta.partial_json).join('');
+  assert.equal(jsonArg, '{}');
 });

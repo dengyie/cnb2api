@@ -260,6 +260,9 @@ const server = http.createServer(async (req, res) => {
           allowThinking: config.allowThinking,
           thinkingMinTokens: config.thinkingMinTokens,
           thinkingMaxTokens: config.thinkingMaxTokens,
+          shapeFix: config.shapeFix,
+          media: config.anthropicMedia,
+          toolIdSafe: config.toolIdSafe,
         });
       } catch (e) {
         if (e instanceof ProtocolError) {
@@ -272,10 +275,21 @@ const server = http.createServer(async (req, res) => {
 
       const transform = {
         // 流式：OpenAI chunk → Anthropic 事件
-        stream: new AnthropicStream({ model: clientModel, requestId, mergeReasoning: config.reasoningMerge }),
+        stream: new AnthropicStream({
+          model: clientModel, requestId,
+          mergeReasoning: config.reasoningMerge,
+          usageDetails: config.usageDetails,
+        }),
         frame,
+        pingMs: config.anthropicPingMs,
         // 非流式：OpenAI 聚合对象 → Messages
-        response: (body, ctx) => toAnthropicResponse(body, { model: clientModel, requestId, nameMap: ctx?.nameMap || {} }),
+        response: (body, ctx) => toAnthropicResponse(body, {
+          model: clientModel, requestId,
+          nameMap: ctx?.nameMap || {},
+          idMap: openaiPayload.idMap || ctx?.idMap || null,
+          stopSequence: ctx?.stopSequence || null,
+          usageDetails: config.usageDetails,
+        }),
       };
 
       const out = await forward({ reqId, payload: openaiPayload, wantStream, res, transform });

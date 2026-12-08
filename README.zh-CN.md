@@ -10,7 +10,7 @@
 [![OpenAI](https://img.shields.io/badge/Protocol-OpenAI-412991.svg?style=flat-square&logo=openai&logoColor=white)](https://platform.openai.com/)
 [![OpenAI Responses](https://img.shields.io/badge/Protocol-OpenAI%20Responses-412991.svg?style=flat-square)](https://platform.openai.com/docs/api-reference/responses)
 [![Anthropic](https://img.shields.io/badge/Protocol-Anthropic%20Claude-D97706.svg?style=flat-square&logo=anthropic&logoColor=white)](https://docs.anthropic.com/)
-[![Tests](https://img.shields.io/badge/tests-136%20passed-brightgreen.svg?style=flat-square)]()
+[![Tests](https://img.shields.io/badge/tests-147%20passed-brightgreen.svg?style=flat-square)]()
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · [核心特性](#核心特性) · [系统架构](#系统架构与自愈全景) · [快速上手](#快速上手) · [Claude Code 直连](#claude-code-直连集成) · [终端看板](#终端额度看板)
 
@@ -51,6 +51,7 @@ CNB 官方每月向每个认证组织免费赠送 500 至 1,166 点 AI Credits �
 | **三协议栈引擎** | OpenAI Chat + OpenAI Responses + Anthropic Claude | 将 `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 统一映射到同一 CNB 上游，支持流式、工具调用、推理 item 与使用量对账。 |
 | **Responses 会话延续** | 无上游会话接口也支持 `previous_response_id` / `store` | 进程内 LRU + TTL 把已存 input/output item 回放为 chat 消息；`store:false` 与未知 id 明确报错，绝不静默截断上下文。 |
 | **兼容性增强** | 工具 schema、推理签名与拒答过滤 | 规范化 atypical 工具 schema / tool_choice、回放带签名的推理块并在 11159 时免签名重试、合并流式推理分片、剔除独立拒答行。 |
+| **三协议转换保真** | Chat / Responses / Messages 统一的媒体、工具与推理转换 | 真实转发图片与文本文档、修复工具调用配对与 ID、归一 `reasoning` 字段、映射 effort/budget，并补齐 usage 明细、stop_reason 与流式 ping。 |
 | **出站中性化防线** | 三层反拦截误报规避机制 | 智能改写客户端计费头与特征短语，将 `developer` 规范化为 `system`，并在遭遇 400/11128 时自动执行阶梯重试。 |
 | **极简零依赖内核** | 最小化受攻击面与秒级启动 | 严格基于 Node.js 22+ 原生模块构建（`fetch`、`ReadableStream`、`crypto.timingSafeEqual`），免去 `npm install`。 |
 | **v5.2 自愈架构** | 动态域名自动跟随与零凭据保留 | 工作区启动时读取临时 `CNB_TOKEN`，将新子域名上报至 `/ops/register`，Nginx 自动热加载 upstream（约 2 分 13 秒恢复）。 |
@@ -214,6 +215,14 @@ npm run quota
 | `PROXY_SIGNATURE_MAX` / `PROXY_SIGNATURE_TTL_MS` | `2048` / `1800000` | 内存签名缓存的条数与有效期上限。 |
 | `PROXY_QUOTA_CACHE_MS` | `30000` | `GET /quota` 缓存时间（同时合并并发查询）。 |
 | `PROXY_QUOTA_BASE` | `https://api.cnb.cool` | 计费 API 基址；仅私有部署/测试时覆盖。 |
+| `PROXY_ANTHROPIC_MEDIA` | `1` | 将 Anthropic 图片/文档块真实转为 OpenAI content part；设 `0` 回到文本占位符。 |
+| `PROXY_RESPONSES_MEDIA` | `1` | 将 Responses `input_image` / `input_file` 真实转为 chat content part。 |
+| `PROXY_SHAPE_FIX` | `1` | 上提内嵌 system、修复工具调用配对、补 stub tools、归一 effort/display。 |
+| `PROXY_TOOL_ID_SAFE` | `1` | 工具 ID 净化为 `[A-Za-z0-9_-]`，不安全 ID 编码为 `mp_…` 并在响应中还原。 |
+| `PROXY_REASONING_FIELD` | `1` | 将 `reasoning_content` / `reasoning_details` 折叠为上游认的 `reasoning`。 |
+| `PROXY_STRIP_EMPTY_TOOLS` | `1` | 剔除会让 OpenAI 兼容客户端误判推理块结束的空 `tool_calls: []` 增量。 |
+| `PROXY_USAGE_DETAILS` | `1` | 上游提供时输出缓存读写与推理 token 明细。 |
+| `PROXY_ANTHROPIC_PING_MS` | `15000` | Messages SSE 周期 ping 间隔；`0` 表示只保留首个 ping。 |
 | `REGISTER_URL` | 无（可选） | 动态域名自注册中继端点地址（`/ops/register`）。 |
 | `REG_TOKEN` | 无（可选） | 动态域名自注册通信鉴权凭据。 |
 
@@ -241,6 +250,9 @@ npm run quota
 
 **监控能否通过 HTTP 读取额度？**  
 可以。`GET /quota`（同一 `PROXY_KEY`）返回规范化后的 Credits / 核时快照，带短缓存；原始 CNB 错误体不会外泄。
+
+**真实媒体转发一定成功吗？**  
+尽力而为：图片按 OpenAI `image_url` part 发送，文本文档按文本发送；非文本文档降级为带说明的文本，因为 CNB chat 端点没有通用文件 part。若上游拒绝，沿用现有错误分类与重试阶梯；可用 `PROXY_ANTHROPIC_MEDIA=0` / `PROXY_RESPONSES_MEDIA=0` 回到占位符。
 
 **使用本项目是否违反平台规范？**  
 完全合规。CNB2API 完全运行在用户自有合规工作区中，调用公开的平台端点，使用平台签发的流水线临时凭证，严格在组织已分配的合法配额内运行。

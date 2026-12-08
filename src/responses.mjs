@@ -9,6 +9,7 @@ import { config } from './config.mjs';
 import { frame } from './anthropic.mjs';
 import { normalizeTools, toChatTool, mapToolName } from './normalize.mjs';
 import { ReasoningCoalescer, contentFilterText } from './reasoning.mjs';
+import { responsesPart, joinContent, restoreToolId } from './anthropic-shapes.mjs';
 
 export class ResponsesProtocolError extends Error {
   constructor(message, status = 400) {
@@ -66,29 +67,12 @@ export const responseStore = new ResponseStore({
 
 // ---- 请求侧：Responses → chat.completions --------------------------------
 
-function partText(p) {
-  if (typeof p === 'string') return p;
-  if (!plain(p)) return '';
-  switch (p.type) {
-    case 'input_text':
-    case 'output_text':
-    case 'text':
-      return typeof p.text === 'string' ? p.text : '';
-    case 'refusal':
-      return typeof p.refusal === 'string' ? p.refusal : '';
-    case 'input_image': {
-      const src = p.image_url || (plain(p.source)
-        ? (p.source.type === 'base64'
-          ? `data:${p.source.media_type || 'image/png'};base64,${p.source.data || ''}`
-          : p.source.url)
-        : '');
-      return src ? `[image: ${String(src).slice(0, 200)}]` : '';
-    }
-    case 'input_file':
-      return `[file: ${p.filename || p.file_id || 'unknown'}]`;
-    default:
-      return '';
-  }
+function partsContent(parts, { media = true } = {}) {
+  const list = (Array.isArray(parts) ? parts : [parts]).map((p) => {
+    if (typeof p === 'string') return { type: 'text', text: p };
+    return responsesPart(p, { media });
+  });
+  return joinContent(list);
 }
 
 function appendItems(items, messages, depth = 0) {
@@ -128,7 +112,10 @@ function appendItems(items, messages, depth = 0) {
       continue;
     }
     if (raw.type === 'function_call_output') {
-      messages.push({ role: 'tool', tool_call_id: raw.call_id || '', content: typeof raw.output === 'string' ? raw.output : JSON.stringify(raw.output ?? '') });
+      const content = Array.isArray(raw.output)
+        ? partsContent(raw.output, { media: config.responsesMedia })
+        : (typeof raw.output === 'string' ? raw.output : JSON.stringify(raw.output ?? ''));
+      messages.push({ role: 'tool', tool_call_id: raw.call_id || '', content: typeof content === 'string' ? content : JSON.stringify(content) });
       continue;
     }
     if (raw.type !== 'message') continue;
@@ -137,11 +124,11 @@ function appendItems(items, messages, depth = 0) {
       throw new ResponsesProtocolError(`input[].role: unsupported role ${JSON.stringify(raw.role)}`);
     }
     const parts = Array.isArray(raw.content) ? raw.content : [raw.content];
-    const text = parts.map(partText).join('');
+    const content = partsContent(parts, { media: config.responsesMedia });
     if (role === 'tool') {
-      messages.push({ role: 'tool', tool_call_id: raw.call_id || '', content: text });
+      messages.push({ role: 'tool', tool_call_id: raw.call_id || '', content: typeof content === 'string' ? content : JSON.stringify(content) });
     } else {
-      messages.push(attachReasoning({ role, content: text }));
+      messages.push(attachReasoning({ role, content }));
     }
   }
 }
@@ -234,7 +221,7 @@ function statusFrom(finishReason) {
   return { status: 'completed', details: null };
 }
 
-function outputFromCompletion(body, { nameMap = {} } = {}) {
+function outputFromCompletion(body, { nameMap = {}, idMap = null } = {}) {
   const choice = body?.choices?.[0] || {};
   const msg = choice.message || {};
   const output = [];
@@ -250,7 +237,7 @@ function outputFromCompletion(body, { nameMap = {} } = {}) {
     output.push({
       type: 'function_call',
       id: uid('fc'),
-      call_id: tc.id || uid('call'),
+      call_id: restoreToolId(tc.id || uid('call'), idMap),
       name: mapToolName(tc.function?.name || '', nameMap),
       arguments: typeof tc.function?.arguments === 'string' ? tc.function.arguments : '{}',
       status: 'completed',
@@ -288,12 +275,13 @@ function buildResponse({ id, model, createdAt, output = [], usage = {}, context 
 // ---- 流式状态机 -----------------------------------------------------------
 
 export class ResponsesStream {
-  constructor({ id, model, createdAt, context, nameMap = {}, mergeReasoning = true }) {
+  constructor({ id, model, createdAt, context, nameMap = {}, mergeReasoning = true, idMap = null }) {
     this.id = id;
     this.model = model;
     this.createdAt = createdAt;
     this.context = context;
     this.nameMap = nameMap;
+    this.idMap = idMap;
     this.coalescer = new ReasoningCoalescer({ enabled: mergeReasoning });
     this.started = false;
     this.finished = false;
@@ -318,6 +306,7 @@ export class ResponsesStream {
   feed(chunk, ctx = {}) {
     this.out.length = 0;
     if (this.nameMap === undefined || Object.keys(ctx.nameMap || {}).length) this.nameMap = ctx.nameMap || this.nameMap;
+    if (ctx.idMap instanceof Map) this.idMap = ctx.idMap;
     this.start();
     if (chunk?.usage) this.usage = chunk.usage;
     const choice = chunk?.choices?.[0];
@@ -374,7 +363,7 @@ export class ResponsesStream {
     const s = this.slot(key, {
       type: 'function_call', id: uid('fc'), call_id: tc.id || '', name: mapToolName(tc.function?.name || '', this.nameMap), arguments: '', status: 'in_progress',
     }, 'function_call');
-    if (!s.item.call_id && tc.id) s.item.call_id = tc.id;
+    if (tc.id) s.item.call_id = restoreToolId(tc.id, this.idMap);
     if (tc.function?.name) {
       const name = mapToolName(tc.function.name, this.nameMap);
       if (name) s.item.name = name;
@@ -462,7 +451,9 @@ export function createResponsesAdapter(body) {
     stream,
     frame,
     response: (chatBody, ctx = {}) => {
-      const { output, finishReason, usage } = outputFromCompletion(chatBody, { nameMap: ctx.nameMap || {} });
+      const { output, finishReason, usage } = outputFromCompletion(chatBody, {
+        nameMap: ctx.nameMap || {}, idMap: ctx.idMap || null,
+      });
       const { status, details } = statusFrom(finishReason);
       return buildResponse({
         id, model: chatBody?.model || payload.model, createdAt, output, usage,

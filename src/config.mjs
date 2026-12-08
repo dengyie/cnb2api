@@ -4,6 +4,8 @@ const positiveInt = (raw, fallback) => {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 };
+// 0 是合法值（例如关闭 ping）；其余负值/非法值回退默认。
+const nonNegativeInt = (raw, fallback) => (raw === '0' ? 0 : positiveInt(raw, fallback));
 
 export const config = {
   port: Number(process.env.PROXY_PORT || 9001),
@@ -66,6 +68,17 @@ export const config = {
   signatureReplay: process.env.PROXY_SIGNATURE_REPLAY !== '0',
   signatureMaxEntries: positiveInt(process.env.PROXY_SIGNATURE_MAX, 2048),
   signatureTtlMs: positiveInt(process.env.PROXY_SIGNATURE_TTL_MS, 1_800_000),
+  // 三协议转换保真：媒体真实转发、形状修复、工具 ID、reasoning 字段、空 delta。
+  // 默认开启，逐项可用 env 关闭以兼容既有客户端。
+  anthropicMedia: process.env.PROXY_ANTHROPIC_MEDIA !== '0',
+  responsesMedia: process.env.PROXY_RESPONSES_MEDIA !== '0',
+  shapeFix: process.env.PROXY_SHAPE_FIX !== '0',
+  toolIdSafe: process.env.PROXY_TOOL_ID_SAFE !== '0',
+  normalizeReasoningField: process.env.PROXY_REASONING_FIELD !== '0',
+  stripEmptyToolCalls: process.env.PROXY_STRIP_EMPTY_TOOLS !== '0',
+  usageDetails: process.env.PROXY_USAGE_DETAILS !== '0',
+  // 流式 ping 周期；0 表示只保留 message_start 时的一次 ping。
+  anthropicPingMs: nonNegativeInt(process.env.PROXY_ANTHROPIC_PING_MS, 15_000),
   // /quota 短缓存：既降 CNB charge API 压力，也避免并发请求把额度读爆。
   quotaCacheMs: positiveInt(process.env.PROXY_QUOTA_CACHE_MS, 30_000),
   // charge API 基址：生产固定为 CNB，测试可指向本地 mock。

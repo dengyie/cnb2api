@@ -30,6 +30,7 @@ src/
 ├── anthropic.mjs  Anthropic Messages ⇄ chat adapter (protocol transform)
 ├── responses.mjs  OpenAI Responses ⇄ chat adapter + in-memory response store
 ├── normalize.mjs  pure tool-schema / message-shape normalization
+├── anthropic-shapes.mjs  shared pure conversion: media, tool pairing/IDs, reasoning, effort, usage/stop
 ├── reasoning.mjs  signature capture/replay, reasoning coalescing, refusal filter
 ├── usage.mjs    per-boot token/request counters exposed at /usage
 ├── quota.mjs    CNB charge API client for the /quota route + CLI
@@ -48,8 +49,10 @@ client ──POST /v1/chat/completions | /v1/responses | /v1/messages──▶ s
   ① OPTIONS → 204 (CORS: Authorization/Content-Type only)
   ② auth: Bearer PROXY_KEY (required env, no default) → fail count → over cap = 429
   ③ read body: 4 MiB cap (over = 413), invalid JSON = 400
-  ③a protocol adapters: responses.mjs / anthropic.mjs translate inbound items to chat payload
-  ④ proxy.mjs: normalize outbound → neutralize → thinking policy → signature replay → fetch upstream (forced stream:true)
+  ③a protocol adapters: responses.mjs / anthropic.mjs + anthropic-shapes.mjs translate
+      inbound items to chat payload (media, tool pairing/IDs, reasoning, effort)
+  ④ proxy.mjs: signature replay → normalize outbound (tool schemas, reasoning field,
+      tool IDs) → neutralize → thinking policy → fetch upstream (forced stream:true)
       · prepareOutbound(): fingerprint rewrites, developer→system, system hoist
       · thinking policy: strip toggles by default; with ALLOW_THINKING=1 keep
         them and raise max_tokens to a safe floor (see Thinking toggles)
@@ -201,6 +204,35 @@ WorkBuddy provider plugin, with no WorkBuddy login and no new upstream:
   Responses and Anthropic streams. Blocks still open immediately, preserving
   the Anthropic requirement that thinking precede text.
 
+### Three-protocol conversion fidelity
+
+`anthropic-shapes.mjs` is the shared pure layer used by all three inbounds:
+
+- **Media**: Anthropic `image` blocks become OpenAI `image_url` parts (base64
+  data URL or URL); `document` text sources become real text and non-text
+  documents degrade to a labeled text note. Responses `input_image` /
+  `input_file` items follow the same rule. Text parts are coalesced so plain
+  text messages keep their string shape.
+- **Tool exchange repair**: unanswered `tool_use` gets a synthetic `tool_result`,
+  orphan results become user text, duplicates are dropped, and inner `system`
+  messages are hoisted to the top-level system prompt. If history has tool
+  calls but no declared tools, minimal stub tools are added.
+- **IDs and reasoning**: tool IDs are sanitized to `[A-Za-z0-9_-]` (unsafe IDs get
+  an `mp_<base64url>` form) and restored on the way out; `reasoning_content` /
+  `reasoning_details` fold into the single `reasoning` field the CNB/CodeBuddy
+  upstream consumes; empty `tool_calls: []` deltas are dropped before adapters.
+- **Thinking and usage**: effort priority is message-level `output_config` →
+  top-level `output_config` → `thinking.effort` → `budget_tokens`, with `xhigh`
+  folded to `high` and budget capped to `max_tokens-1024`. Responses and
+  Messages usage objects carry cache-read/write and reasoning-token details
+  when upstream reports them; stop reasons are normalized and sealed thinking
+  round-trips as `redacted_thinking`.
+- **Stream lifecycle**: `proxy.mjs` drives optional periodic `ping` events
+  (only after `message_start`) and writes a safe `error` event on post-header
+  aborts. Tool blocks that close without arguments emit `{}` as
+  `input_json_delta`. All of this is inert for Chat passthrough unless the
+  corresponding adapter opts in.
+
 ### HTTP quota endpoint
 
 `GET /quota` reuses `quota.mjs` (`fetchQuota` + `normalize`) with `CNB_TOKEN`
@@ -233,9 +265,11 @@ usage + finish_reason), client-abort cancellation, upstream 500 passthrough,
 connect timeout → 504, stream stall → idle watchdog, 11128 fingerprint rewrites
 and the fallback ladder (fold / obfuscate / no retry for non-11128 400s),
 11159 signature retry, routing (`/health`, `/v1/models`, 404).
-`test/neutralize.test.mjs` and `test/normalize.test.mjs` / `test/reasoning.test.mjs`
-cover the pure helpers; `test/responses.test.mjs` and `test/quota-route.test.mjs`
-exercise the new routes end-to-end against local mocks. Run with `node --test`.
+`test/neutralize.test.mjs`, `test/normalize.test.mjs`,
+`test/anthropic-shapes.test.mjs` and `test/reasoning.test.mjs` cover the pure
+helpers; `test/responses.test.mjs` and `test/quota-route.test.mjs` exercise the
+new routes end-to-end against local mocks. `test/anthropic.test.mjs` covers
+Messages request/response/stream fidelity. Run with `node --test`.
 
 ## 6. Non-goals
 

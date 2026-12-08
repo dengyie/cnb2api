@@ -11,6 +11,7 @@ import {
   configureSignatureStore, signatureStore, applySignaturesToMessages,
   SignatureCollector, conversationKeyFor, isInvalidSignatureError, isRefusalText,
 } from './reasoning.mjs';
+import { stripEmptyToolCalls } from './anthropic-shapes.mjs';
 
 configureSignatureStore({ maxEntries: config.signatureMaxEntries, ttlMs: config.signatureTtlMs });
 
@@ -58,12 +59,18 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
     ? applySignaturesToMessages(outbound?.messages, signatureStore, { conversationKey, model })
     : { messages: outbound?.messages, applied: 0, entries: [] };
   if (signed.applied) log.info(reqId, 'reasoning signatures replayed', { count: signed.applied });
-  const normalizeOpts = { normalizeTools: config.normalizeTools, renameToolNames: config.renameToolNames };
+  const normalizeOpts = {
+    normalizeTools: config.normalizeTools,
+    renameToolNames: config.renameToolNames,
+    reasoningField: config.normalizeReasoningField,
+    toolIdSafe: config.toolIdSafe,
+  };
   const signedBody = signed.applied && outbound && typeof outbound === 'object'
     ? { ...outbound, messages: signed.messages }
     : outbound;
   const normalized = normalizeOutbound(signedBody, normalizeOpts);
   const nameMap = normalized.nameMap;
+  const idMap = normalized.idMap;
 
   const attempts = [{ strategy: 'primary', body: normalized.payload }];
   if (signed.applied) {
@@ -152,6 +159,20 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
         res.write(transform.frame(e));
       }
     };
+    // 协议适配器可选 ping：仅在 message_start 之后由适配器决定发不发。
+    // 定时器每收到一个上游 chunk 重置，结束/异常统一清理，避免长连接泄漏。
+    let pingTimer = null;
+    const pingEvery = transform?.pingMs || 0;
+    const schedulePing = () => {
+      if (pingTimer) clearTimeout(pingTimer);
+      if (!transform?.stream?.ping || !pingEvery) return;
+      pingTimer = setTimeout(() => {
+        writeEvents(transform.stream.ping());
+        schedulePing();
+      }, pingEvery);
+    };
+    schedulePing();
+
     const reader = up.body.getReader();
     const dec = new TextDecoder();
     let idle;
@@ -180,13 +201,15 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
       if (c0?.finish_reason === 'content_filter' && typeof c0.delta?.content === 'string' && isRefusalText(c0.delta.content)) {
         forwarded = { ...j, choices: [{ ...c0, delta: { ...c0.delta, content: '' } }] };
       }
+      // 上游每条 delta 都带空 tool_calls: [] 会让 OpenAI 兼容客户端误判推理块结束。
+      forwarded = stripEmptyToolCalls(forwarded, { enabled: config.stripEmptyToolCalls });
       const choice = forwarded.choices?.[0];
       if (choice) {
         if (choice.finish_reason) upstreamFinish = choice.finish_reason;
         if (choice.delta?.reasoning_content) sawReasoning = true;
         if (choice.delta?.content) sawContent = true;
       }
-      if (transform) writeEvents(transform.stream.feed(forwarded, { nameMap }));
+      if (transform) writeEvents(transform.stream.feed(forwarded, { nameMap, idMap }));
     };
     const parseLines = (lines) => {
       for (const line of lines) handleLine(line);
@@ -224,10 +247,11 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
           }
           decodeAndParse(value); // 解码仅用于 usage 提取 + 协议解析（stream:true 保多字节跨 chunk 不乱码）
         }
+        schedulePing();
       }
       // 收尾 flush：末尾 usage chunk 若不以换行结尾（上游直接 FIN），残余在 sseTail 里，此处补解析
       decodeAndParse(null);
-      if (transform) writeEvents(transform.stream.end({ nameMap }));
+      if (transform) writeEvents(transform.stream.end({ nameMap, idMap }));
       if (collector) {
         const entry = collector.entry(conversationKey, model);
         if (entry) signatureStore.save(entry);
@@ -240,11 +264,15 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
       ac.abort();
       // 中途断流归因：客户端先断（res 已死）→ 取消上游属正常止损；res 仍活 → 上游停滞/读失败（watchdog 或传输错误）
       if (res.destroyed || res.writableEnded) clientGone = true;
-      if (transform) writeEvents(transform.stream.abort({ nameMap }));
+      if (transform && !clientGone && transform.stream.error) {
+        writeEvents(transform.stream.error(500, { error: { message: 'upstream stream interrupted' } }));
+      }
+      if (transform) writeEvents(transform.stream.abort({ nameMap, idMap }));
       if (!res.destroyed) res.end();
       log.warn(reqId, 'stream aborted', { err: String(e).slice(0, 120) });
     } finally {
       clearTimeout(idle);
+      if (pingTimer) clearTimeout(pingTimer);
     }
     // 上游 thinking 变体的退化形态：推理把 max_tokens 吃光，正文一个字都没出。
     // 客户端只拿到思考块/空 content，日志给出可操作的修复方向（不是协议错误，不改响应）。
@@ -291,7 +319,7 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
     const entry = collector.entry(conversationKey, model);
     if (entry) signatureStore.save(entry);
   }
-  if (transform) return { handled: false, status: 200, body: transform.response(body, { nameMap }) };
+  if (transform) return { handled: false, status: 200, body: transform.response(body, { nameMap, idMap }) };
   return { handled: false, status: 200, body };
 }
 

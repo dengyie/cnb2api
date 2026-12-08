@@ -151,7 +151,8 @@ test('reasoning item + previous_response_id 回放上下文', async () => {
   await second.json();
   const roles = state.lastBody.messages.map((m) => m.role);
   assert.deepEqual(roles, ['user', 'assistant', 'user']);
-  assert.equal(state.lastBody.messages[1].reasoning_content, 'thinking');
+  // CodeBuddy 上游只认 reasoning；reasoning_content 在出站前已归一。
+  assert.equal(state.lastBody.messages[1].reasoning, 'thinking');
   assert.equal(state.lastBody.messages[1].content, 'answer');
   assert.equal(state.lastBody.messages[2].content, 'next');
 });
@@ -175,4 +176,24 @@ test('未知 previous_response_id / item_reference / 非法 input → 400', asyn
     const j = await r.json();
     assert.equal(j.error.type, 'invalid_request_error');
   }
+});
+
+test('input_image / input_file 真实转发为 chat 多段 content', async () => {
+  const r = await responses({
+    model: 'mock-model', store: false,
+    input: [{
+      type: 'message', role: 'user', content: [
+        { type: 'input_text', text: 'look' },
+        { type: 'input_image', source: { type: 'base64', media_type: 'image/png', data: 'AAA' } },
+        { type: 'input_file', file: { filename: 'a.txt', file_data: 'data:text/plain;base64,QQ==' } },
+      ],
+    }],
+  });
+  assert.equal(r.status, 200);
+  await r.json();
+  assert.deepEqual(state.lastBody.messages[0].content, [
+    { type: 'text', text: 'look' },
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,AAA' } },
+    { type: 'file', file: { filename: 'a.txt', file_data: 'data:text/plain;base64,QQ==' } },
+  ]);
 });

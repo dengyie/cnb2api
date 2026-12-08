@@ -10,7 +10,7 @@
 [![OpenAI](https://img.shields.io/badge/Protocol-OpenAI-412991.svg?style=flat-square&logo=openai&logoColor=white)](https://platform.openai.com/)
 [![OpenAI Responses](https://img.shields.io/badge/Protocol-OpenAI%20Responses-412991.svg?style=flat-square)](https://platform.openai.com/docs/api-reference/responses)
 [![Anthropic](https://img.shields.io/badge/Protocol-Anthropic%20Claude-D97706.svg?style=flat-square&logo=anthropic&logoColor=white)](https://docs.anthropic.com/)
-[![Tests](https://img.shields.io/badge/tests-136%20passed-brightgreen.svg?style=flat-square)]()
+[![Tests](https://img.shields.io/badge/tests-147%20passed-brightgreen.svg?style=flat-square)]()
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · [Core Features](#core-features) · [Architecture](#system-architecture) · [Quick Start](#quick-start) · [Claude Code Integration](#claude-code-integration) · [Quota Dashboard](#terminal-quota-dashboard)
 
@@ -51,6 +51,7 @@ CNB provides verified organizations with 500 to 1,166 AI Credits and 1,600 compu
 | **Three-Protocol Engine** | OpenAI Chat + OpenAI Responses + Anthropic Claude | Maps `/v1/chat/completions`, `/v1/responses` and `/v1/messages` onto the same CNB upstream, with streaming, tool calls, reasoning items and usage tracking. |
 | **Responses Sessions** | `previous_response_id` / `store` without an upstream session API | Process-local LRU + TTL replays stored input/output items as chat messages; `store:false` and unknown ids fail cleanly instead of silently truncating context. |
 | **Compatibility Hardening** | Tool schemas, reasoning signatures and refusal filtering | Normalizes unusual tool schemas / tool choices, replays signed reasoning blocks with a 11159 retry, coalesces reasoning deltas and drops standalone `content_filter` refusals. |
+| **Three-Protocol Fidelity** | Media, tool exchange and reasoning across Chat / Responses / Messages | Forwards real images and text documents, repairs tool-call pairing and IDs, normalizes `reasoning` fields, maps effort/budget, and enriches usage / stop reasons with periodic stream pings. |
 | **Outbound Neutralizer** | 3-layer anti-blocking defense | Rewrites client billing headers/prompts, normalizes `developer` to `system`, and implements an automated fallback ladder on HTTP 400/11128 rejections. |
 | **Zero-Dependency Core** | Minimal attack surface & instant cold start | Built strictly with Node.js 22+ built-in primitives (`fetch`, `ReadableStream`, `crypto.timingSafeEqual`), requiring no `npm install`. |
 | **v5.2 HA Self-Healing** | Zero static credentials & auto-registration | Workspace boots with ephemeral `CNB_TOKEN`, POSTs its new subdomain to `/ops/register`, and auto-reloads Nginx upstream configurations in ~2m 13s. |
@@ -214,6 +215,14 @@ npm run quota
 | `PROXY_SIGNATURE_MAX` / `PROXY_SIGNATURE_TTL_MS` | `2048` / `1800000` | Bounds of the in-memory signature cache. |
 | `PROXY_QUOTA_CACHE_MS` | `30000` | Cache TTL for `GET /quota` (also dedupes concurrent reads). |
 | `PROXY_QUOTA_BASE` | `https://api.cnb.cool` | Charge API base URL; override only for private deployments/tests. |
+| `PROXY_ANTHROPIC_MEDIA` | `1` | Forward Anthropic image/document blocks as real OpenAI content parts. Set to `0` for text placeholders. |
+| `PROXY_RESPONSES_MEDIA` | `1` | Forward Responses `input_image` / `input_file` as real chat content parts. |
+| `PROXY_SHAPE_FIX` | `1` | Hoist inner system messages, repair tool pairing, add stub tools and normalize effort/display. |
+| `PROXY_TOOL_ID_SAFE` | `1` | Sanitize tool IDs to `[A-Za-z0-9_-]`, encode unsafe IDs as `mp_…` and restore them in responses. |
+| `PROXY_REASONING_FIELD` | `1` | Fold `reasoning_content` / `reasoning_details` into the upstream's `reasoning` field. |
+| `PROXY_STRIP_EMPTY_TOOLS` | `1` | Drop `tool_calls: []` deltas that prematurely end reasoning blocks in OpenAI-compatible clients. |
+| `PROXY_USAGE_DETAILS` | `1` | Expose cache read/write and reasoning-token details when upstream reports them. |
+| `PROXY_ANTHROPIC_PING_MS` | `15000` | Periodic Messages SSE ping interval; `0` keeps only the initial ping. |
 | `REGISTER_URL` | None (Optional) | Target relay endpoint (`/ops/register`) for dynamic registration. |
 | `REG_TOKEN` | None (Optional) | Shared secret token authorizing registration calls. |
 
@@ -241,6 +250,9 @@ Unusual JSON Schema shapes (root unions, tuples, untyped enums, boolean schemas)
 
 **Can monitoring read quota over HTTP?**  
 Yes. `GET /quota` (same `PROXY_KEY`) returns the normalized credits / core-hours snapshot with a short cache. It never forwards raw CNB error bodies.
+
+**Does real media forwarding always work upstream?**  
+It is best effort: image blocks are sent as OpenAI `image_url` parts and text documents as text. Non-text documents degrade to a labeled text note because the CNB chat endpoint has no generic file part. If the upstream rejects a payload, the existing error classification and retry ladder apply; `PROXY_ANTHROPIC_MEDIA=0` / `PROXY_RESPONSES_MEDIA=0` restore placeholders.
 
 **Does this service violate CNB platform policies?**  
 No. CNB2API runs within your own authorized cloud workspace, calls documented platform completion APIs using platform-issued ephemeral tokens, and strictly consumes your own allocated organization quotas.

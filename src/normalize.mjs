@@ -155,11 +155,19 @@ export function restoreToolNames(value, nameMap = {}) {
   return out;
 }
 
+import { normalizeReasoningField as canonicalReasoning, applyToolIdSafety } from './anthropic-shapes.mjs';
+
 // 入站前的形状归一化。不改动调用方传入的对象；高风险改名由调用方显式开启。
-export function normalizeOutbound(payload, { normalizeTools: doTools = true, renameToolNames = false } = {}) {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return { payload, nameMap: {} };
+export function normalizeOutbound(payload, {
+  normalizeTools: doTools = true,
+  renameToolNames = false,
+  reasoningField = true,
+  toolIdSafe = true,
+} = {}) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return { payload, nameMap: {}, idMap: new Map() };
   const out = { ...payload };
   let nameMap = {};
+  const idMap = new Map();
 
   if (doTools && Array.isArray(out.tools)) {
     const r = normalizeTools(out.tools, { renameNames: renameToolNames });
@@ -180,12 +188,17 @@ export function normalizeOutbound(payload, { normalizeTools: doTools = true, ren
     out.max_tokens = out.max_completion_tokens;
     delete out.max_completion_tokens;
   }
-  if (doTools && Array.isArray(out.messages)) {
-    out.messages = out.messages.map((m) => {
-      if (!plain(m) || m.role !== 'assistant' || !Array.isArray(m.tool_calls) || !m.tool_calls.length) return m;
-      if (m.content === undefined || m.content === null || m.content === '') return { ...m, content: ' ' };
-      return m;
-    });
+  if (Array.isArray(out.messages)) {
+    // WorkBuddy/CodeBuddy 上游只认 reasoning，reasoning_content / reasoning_details 会被丢弃。
+    out.messages = canonicalReasoning(out.messages, { enabled: reasoningField });
+    if (doTools) {
+      out.messages = out.messages.map((m) => {
+        if (!plain(m) || m.role !== 'assistant' || !Array.isArray(m.tool_calls) || !m.tool_calls.length) return m;
+        if (m.content === undefined || m.content === null || m.content === '') return { ...m, content: ' ' };
+        return m;
+      });
+    }
+    out.messages = applyToolIdSafety(out.messages, idMap, { enabled: toolIdSafe });
   }
-  return { payload: out, nameMap };
+  return { payload: out, nameMap, idMap };
 }
