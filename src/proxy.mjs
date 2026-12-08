@@ -12,6 +12,30 @@ import {
   SignatureCollector, conversationKeyFor, isInvalidSignatureError, isRefusalText,
 } from './reasoning.mjs';
 import { stripEmptyToolCalls } from './anthropic-shapes.mjs';
+import {
+  stripModelSuffix, parseContextLimit, classifyRefusalShape, safeErrorDetails,
+  stripRefusalShape, estimateTokens,
+} from './context-usage.mjs';
+import { observeModelMeta } from './models.mjs';
+
+// 拒绝形状记忆：进程内、有界、带 TTL；只对明确归因的上游拒绝生效。
+const shapeMemory = new Map();
+function rememberShape(model, shape) {
+  if (!config.shapeMemory || !model || !shape) return;
+  shapeMemory.set(`${model}\u0000${shape}`, Date.now() + config.shapeMemoryTtlMs);
+  for (const [k, expires] of shapeMemory) if (expires <= Date.now()) shapeMemory.delete(k);
+  while (shapeMemory.size > config.shapeMemoryMax) shapeMemory.delete(shapeMemory.keys().next().value);
+}
+function shapesFor(model) {
+  if (!config.shapeMemory || !model) return [];
+  const out = [];
+  for (const [k, expires] of shapeMemory) {
+    if (expires <= Date.now()) { shapeMemory.delete(k); continue; }
+    const [m, shape] = k.split('\u0000');
+    if (m === model) out.push(shape);
+  }
+  return out;
+}
 
 configureSignatureStore({ maxEntries: config.signatureMaxEntries, ttlMs: config.signatureTtlMs });
 
@@ -39,12 +63,23 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
 
   // 出站中性化：两条协议栈（OpenAI 透传 / Anthropic 转换）在这里汇合，
   // 关键词风控与首条 system 形状的规避只做一次（见 neutralize.mjs）。
-  const { payload: outbound, rewritten } = prepareOutbound(payload, {
+  const prepared = prepareOutbound(payload, {
     enabled: config.neutralize,
     aggressive: config.neutralizeAggressive,
     ensureSystem: config.ensureSystemFirst,
     syntheticSystem: config.syntheticSystem,
   });
+  const rewritten = prepared.rewritten;
+  let outbound = prepared.payload;
+  // [1m] 只是给客户端看的窗口提示，真实上游模型 id 必须去掉后缀。
+  const baseModel = outbound && typeof outbound.model === 'string' ? stripModelSuffix(outbound.model) : '';
+  let usedModel = baseModel || '';
+  if (config.model1mSuffix && baseModel && baseModel !== outbound.model) outbound = { ...outbound, model: baseModel };
+  const rememberedShapes = shapesFor(baseModel);
+  for (const shape of rememberedShapes) {
+    outbound = stripRefusalShape(outbound, shape);
+    log.info(reqId, 'refusal shape downgraded', { shape });
+  }
   if (rewritten) log.info(reqId, 'outbound neutralized', { fields: rewritten });
 
   // 上游内容风控（HTTP 400 / 业务码 11128）是「客户端指纹」的模糊匹配：
@@ -101,7 +136,7 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
       // res 已死 = 客户端先断开触发 abort（正常行为），请求未产生上游结果，不计 errors
       if (res.writableEnded || res.destroyed) return { handled: true, status: null };
       // res 仍活 = 纯上游侧连接故障（超时 or 拒绝），计入 errors：看板最该暴露的信号
-      recordUsage({ errors: 1 });
+      recordUsage({ errors: 1, model: usedModel });
       if (ac.signal.aborted) {
         log.warn(reqId, 'upstream connect timeout', { ms: config.upstreamTimeoutMs });
         return { handled: false, status: 504, body: { error: { message: 'upstream connect timeout' } } };
@@ -121,6 +156,37 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
     if (res.destroyed || res.writableEnded) return { handled: true, status: null };
 
     const t = await up.text().catch(() => '');
+    const details = safeErrorDetails(t, { enabled: config.errorDetails });
+    // 上下文超限：结构化返回并顺手嗅探真实窗口，供 /v1/models 与客户端显示。
+    if (config.contextErrorHint) {
+      const limit = parseContextLimit(up.status, t);
+      if (limit) {
+        if (baseModel) observeModelMeta(baseModel, { context_window: limit.limit }, 'upstream');
+        recordUsage({ errors: 1, model: usedModel });
+        const used = limit.used || (config.contextEstimate ? estimateTokens(payload) : undefined);
+        return {
+          handled: false, status: 400,
+          body: { error: {
+            ...details,
+            code: 'context_length_exceeded', message: 'context length exceeded', param: 'messages',
+            ...(used ? { context: { model: baseModel, used, limit: limit.limit } } : {}),
+          } },
+        };
+      }
+    }
+    // 形状拒绝：记住归因，并在本轮立即用降级形状重发一次。
+    if (config.shapeMemory) {
+      const shape = classifyRefusalShape(up.status, t);
+      if (shape && baseModel) {
+        rememberShape(baseModel, shape);
+        const marker = `shape-${shape}`;
+        if (!attempts.slice(i + 1).some((a) => a.strategy === marker)) {
+          attempts.splice(i + 1, 0, { strategy: marker, body: stripRefusalShape(attempts[i].body, shape) });
+          log.warn(reqId, 'refusal shape rejected, retrying degraded', { shape, status: up.status });
+          continue;
+        }
+      }
+    }
     if (isInvalidSignatureError(up.status, t)) {
       for (const e of signed.entries) signatureStore.drop(e);
       const retryIdx = attempts.findIndex((a) => a.strategy === 'retry-no-signature');
@@ -134,8 +200,10 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
       continue;
     }
     log.warn(reqId, 'upstream error', { status: up.status, preview: t.slice(0, 200) });
-    recordUsage({ errors: 1 }); // 上游 HTTP 错误（配额耗尽 402/网关 5xx/风控 11128 等）计入 errors
-    return { handled: false, status: up.status, body: safeJsonOrText(t) };
+    recordUsage({ errors: 1, model: usedModel }); // 上游 HTTP 错误（配额耗尽 402/网关 5xx/风控 11128 等）计入 errors
+    const errBody = safeJsonOrText(t);
+    if (errBody && typeof errBody === 'object' && errBody.error && typeof errBody.error === 'object') Object.assign(errBody.error, details);
+    return { handled: false, status: up.status, body: errBody };
   }
 
   // 兜底：循环内每个非 200 分支都已 return，这里只防御未来重构漏写分支。
@@ -193,7 +261,10 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
       let j;
       try { j = JSON.parse(data); } catch { return; /* 心跳/非 JSON 行忽略 */ }
       if (j.usage) usage = j.usage;
-      if (j.model) observeModel(j.model); // 嗅探上游真实模型名（无 list 接口，只能从响应读）
+      if (j.model) {
+        observeModel(j.model); // 嗅探上游真实模型名（无 list 接口，只能从响应读）
+        usedModel = stripModelSuffix(j.model);
+      }
       if (collector) collector.feed(j);
       // content_filter 的拒答行若单独成块，别再喂给协议适配器；原始字节已写出的透传路径无法回溯。
       let forwarded = j;
@@ -286,6 +357,7 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
       completion: usage?.completion_tokens || 0,
       // 客户端主动断开是正常行为，不算错误；只有上游流故障（stall/异常，ok 未置位且非 clientGone）才计
       errors: ok || clientGone ? 0 : 1,
+      model: usedModel,
     });
     log.info(reqId, 'stream done', { ms: Date.now() - started, usage: usage ? 'exact' : 'none' });
     return { handled: true, status: 200 };
@@ -299,12 +371,15 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
   } catch (e) {
     clearTimeout(idleTimer);
     // res 已死 = 客户端先断导致的读取消（abort 上游止损），不计 errors
-    if (!(res.writableEnded || res.destroyed)) recordUsage({ errors: 1 });
+    if (!(res.writableEnded || res.destroyed)) recordUsage({ errors: 1, model: usedModel });
     return { handled: false, status: 504, body: { error: { message: 'upstream stream timeout' } } };
   }
   clearTimeout(idleTimer);
   const body = aggregate(text);
-  if (body.model) observeModel(body.model); // 嗅探上游真实模型名（非流式聚合结果里的 model）
+  if (body.model) {
+    observeModel(body.model); // 嗅探上游真实模型名（非流式聚合结果里的 model）
+    usedModel = stripModelSuffix(body.model);
+  }
   // 非流式同一条退化形态：只有 reasoning_content、没有 content、finish_reason=length
   const agg = body.choices?.[0];
   if (agg?.finish_reason === 'length' && agg.message?.reasoning_content && !agg.message?.content) {
@@ -312,7 +387,7 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
       hint: 'client max_tokens too small; raise it or CNB2API_THINKING_MIN_TOKENS',
     });
   }
-  recordUsage({ prompt: body.usage.prompt_tokens || 0, completion: body.usage.completion_tokens || 0 });
+  recordUsage({ prompt: body.usage.prompt_tokens || 0, completion: body.usage.completion_tokens || 0, model: usedModel });
   log.info(reqId, 'chat done', { ms: Date.now() - started, out: body.usage.completion_tokens });
   if (collector) {
     collector.feed({ choices: [{ message: agg?.message }] });

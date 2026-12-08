@@ -10,7 +10,7 @@
 [![OpenAI](https://img.shields.io/badge/Protocol-OpenAI-412991.svg?style=flat-square&logo=openai&logoColor=white)](https://platform.openai.com/)
 [![OpenAI Responses](https://img.shields.io/badge/Protocol-OpenAI%20Responses-412991.svg?style=flat-square)](https://platform.openai.com/docs/api-reference/responses)
 [![Anthropic](https://img.shields.io/badge/Protocol-Anthropic%20Claude-D97706.svg?style=flat-square&logo=anthropic&logoColor=white)](https://docs.anthropic.com/)
-[![Tests](https://img.shields.io/badge/tests-147%20passed-brightgreen.svg?style=flat-square)]()
+[![Tests](https://img.shields.io/badge/tests-162%20passed-brightgreen.svg?style=flat-square)]()
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · [核心特性](#核心特性) · [系统架构](#系统架构与自愈全景) · [快速上手](#快速上手) · [Claude Code 直连](#claude-code-直连集成) · [终端看板](#终端额度看板)
 
@@ -52,6 +52,8 @@ CNB 官方每月向每个认证组织免费赠送 500 至 1,166 点 AI Credits �
 | **Responses 会话延续** | 无上游会话接口也支持 `previous_response_id` / `store` | 进程内 LRU + TTL 把已存 input/output item 回放为 chat 消息；`store:false` 与未知 id 明确报错，绝不静默截断上下文。 |
 | **兼容性增强** | 工具 schema、推理签名与拒答过滤 | 规范化 atypical 工具 schema / tool_choice、回放带签名的推理块并在 11159 时免签名重试、合并流式推理分片、剔除独立拒答行。 |
 | **三协议转换保真** | Chat / Responses / Messages 统一的媒体、工具与推理转换 | 真实转发图片与文本文档、修复工具调用配对与 ID、归一 `reasoning` 字段、映射 effort/budget，并补齐 usage 明细、stop_reason 与流式 ping。 |
+| **上下文占用可见** | 下游正确显示上下文百分比 | `message_start` 给出零依赖 token 估算，`message_delta` 回填上游真实 usage，`/v1/models` 暴露上下文/输出上限，超限时返回结构化 `context_length_exceeded`。 |
+| **运行可观测性** | 按模型用量与可排障错误 | `/usage` 输出按模型 token/请求明细与标注为估算的 Credit；安全保留上游 `requestId`/`param`；被明确拒绝的请求形状会被记住并自动降级。 |
 | **出站中性化防线** | 三层反拦截误报规避机制 | 智能改写客户端计费头与特征短语，将 `developer` 规范化为 `system`，并在遭遇 400/11128 时自动执行阶梯重试。 |
 | **极简零依赖内核** | 最小化受攻击面与秒级启动 | 严格基于 Node.js 22+ 原生模块构建（`fetch`、`ReadableStream`、`crypto.timingSafeEqual`），免去 `npm install`。 |
 | **v5.2 自愈架构** | 动态域名自动跟随与零凭据保留 | 工作区启动时读取临时 `CNB_TOKEN`，将新子域名上报至 `/ops/register`，Nginx 自动热加载 upstream（约 2 分 13 秒恢复）。 |
@@ -223,6 +225,14 @@ npm run quota
 | `PROXY_STRIP_EMPTY_TOOLS` | `1` | 剔除会让 OpenAI 兼容客户端误判推理块结束的空 `tool_calls: []` 增量。 |
 | `PROXY_USAGE_DETAILS` | `1` | 上游提供时输出缓存读写与推理 token 明细。 |
 | `PROXY_ANTHROPIC_PING_MS` | `15000` | Messages SSE 周期 ping 间隔；`0` 表示只保留首个 ping。 |
+| `PROXY_MODEL_META` | 无 | 模型能力 JSON 映射，如 `{"deepseek-v4.1-flash":{"context_window":1000000,"max_output_tokens":8192}}`。 |
+| `PROXY_MODEL_META_FILE` | 无 | 同结构 JSON 文件路径，优先于 `PROXY_MODEL_META`。 |
+| `PROXY_CONTEXT_ESTIMATE` | `1` | 为 `message_start` / `count_tokens` 估算输入 token；设 `0` 时报 0。 |
+| `PROXY_CONTEXT_ERROR_HINT` | `1` | 将 prompt-too-long 转为结构化 `context_length_exceeded` 并嗅探上限。 |
+| `PROXY_ERROR_DETAILS` | `1` | 在错误 envelope 中安全保留上游 `requestId`/`param`/`code`。 |
+| `PROXY_SHAPE_MEMORY` | `1` | 记住被明确拒绝的请求形状，后续请求自动剥离。 |
+| `PROXY_CREDIT_RATE` | `23000` | `/usage` Credit 粗估使用的 tokens/credit。 |
+| `PROXY_MODEL_1M_SUFFIX` | `0` | 为 ≥1M 上下文模型广告 `[1m]` 后缀（转发时去掉），供 Claude Code 识别。 |
 | `REGISTER_URL` | 无（可选） | 动态域名自注册中继端点地址（`/ops/register`）。 |
 | `REG_TOKEN` | 无（可选） | 动态域名自注册通信鉴权凭据。 |
 
@@ -253,6 +263,12 @@ npm run quota
 
 **真实媒体转发一定成功吗？**  
 尽力而为：图片按 OpenAI `image_url` part 发送，文本文档按文本发送；非文本文档降级为带说明的文本，因为 CNB chat 端点没有通用文件 part。若上游拒绝，沿用现有错误分类与重试阶梯；可用 `PROXY_ANTHROPIC_MEDIA=0` / `PROXY_RESPONSES_MEDIA=0` 回到占位符。
+
+**Claude Code 显示的上下文百分比准确吗？**  
+Messages 适配器在 `message_start` 用零依赖启发式估算输入 token，在 `message_delta` 用上游真实 `prompt_tokens` 回填；`/v1/models` 也会在配置或嗅探到上限后暴露 `context_window`。估算只用于显示与审计，不参与计费。
+
+**提示词超长时会发生什么？**  
+网关返回结构化 `context_length_exceeded` 错误，包含 `model`、`used`、`limit` 与安全的 `request_id`，客户端可据此提示压缩会话，而不是只显示一个含义不明的 400。嗅探到的上限会用于后续 `/v1/models` 响应。
 
 **使用本项目是否违反平台规范？**  
 完全合规。CNB2API 完全运行在用户自有合规工作区中，调用公开的平台端点，使用平台签发的流水线临时凭证，严格在组织已分配的合法配额内运行。

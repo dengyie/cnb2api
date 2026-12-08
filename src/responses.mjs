@@ -10,6 +10,7 @@ import { frame } from './anthropic.mjs';
 import { normalizeTools, toChatTool, mapToolName } from './normalize.mjs';
 import { ReasoningCoalescer, contentFilterText } from './reasoning.mjs';
 import { responsesPart, joinContent, restoreToolId } from './anthropic-shapes.mjs';
+import { metaFor } from './models.mjs';
 
 export class ResponsesProtocolError extends Error {
   constructor(message, status = 400) {
@@ -249,7 +250,7 @@ function outputFromCompletion(body, { nameMap = {}, idMap = null } = {}) {
   return { output, finishReason: choice.finish_reason || 'stop', usage: body?.usage || {} };
 }
 
-function buildResponse({ id, model, createdAt, output = [], usage = {}, context = {}, status = 'completed', details = null, error = null }) {
+function buildResponse({ id, model, createdAt, output = [], usage = {}, context = {}, status = 'completed', details = null, error = null, meta = {} }) {
   return {
     id,
     object: 'response',
@@ -262,7 +263,8 @@ function buildResponse({ id, model, createdAt, output = [], usage = {}, context 
     parallel_tool_calls: context.parallel_tool_calls !== false,
     temperature: context.temperature ?? 1,
     top_p: context.top_p ?? 1,
-    max_output_tokens: context.max_output_tokens ?? null,
+    max_output_tokens: context.max_output_tokens ?? meta.max_output_tokens ?? null,
+    ...(meta.context_window ? { context_window: meta.context_window } : {}),
     tool_choice: context.tool_choice ?? 'auto',
     tools: context.tools || [],
     store: context.store !== false,
@@ -275,11 +277,12 @@ function buildResponse({ id, model, createdAt, output = [], usage = {}, context 
 // ---- 流式状态机 -----------------------------------------------------------
 
 export class ResponsesStream {
-  constructor({ id, model, createdAt, context, nameMap = {}, mergeReasoning = true, idMap = null }) {
+  constructor({ id, model, createdAt, context, nameMap = {}, mergeReasoning = true, idMap = null, meta = {} }) {
     this.id = id;
     this.model = model;
     this.createdAt = createdAt;
     this.context = context;
+    this.meta = meta;
     this.nameMap = nameMap;
     this.idMap = idMap;
     this.coalescer = new ReasoningCoalescer({ enabled: mergeReasoning });
@@ -291,7 +294,7 @@ export class ResponsesStream {
     this.usage = {};
     this.finishReason = null;
     this.result = null;
-    this.skeleton = buildResponse({ id, model, createdAt, context });
+    this.skeleton = buildResponse({ id, model, createdAt, context, meta });
   }
 
   evt(name, data) { return { event: name, data: JSON.stringify(data) }; }
@@ -407,7 +410,7 @@ export class ResponsesStream {
     const { status, details } = statusFrom(this.finishReason || 'stop');
     this.result = buildResponse({
       id: this.id, model: this.model, createdAt: this.createdAt, output: this.output,
-      usage: this.usage, context: this.context, status, details,
+      usage: this.usage, context: this.context, status, details, meta: this.meta,
     });
     this.out.push(this.evt('response.completed', { type: 'response.completed', response: this.result }));
   }
@@ -429,6 +432,7 @@ export class ResponsesStream {
       id: this.id, model: this.model, createdAt: this.createdAt, output: this.output,
       usage: this.usage, context: this.context, status: 'failed',
       error: { code: 'stream_aborted', message: 'upstream stream interrupted' },
+      meta: this.meta,
     });
     this.out.push(this.evt('response.failed', { type: 'response.failed', response: failed }));
     this.out.push(this.evt('error', { type: 'error', code: 'stream_aborted', message: 'upstream stream interrupted', param: null, event_id: uid('evt') }));
@@ -442,8 +446,9 @@ export function createResponsesAdapter(body) {
   const { payload, context, inputItems } = toChatPayload(body);
   const id = uid('resp');
   const createdAt = Math.floor(Date.now() / 1000);
+  const meta = metaFor(payload.model);
   const stream = new ResponsesStream({
-    id, model: payload.model, createdAt, context,
+    id, model: payload.model, createdAt, context, meta,
     mergeReasoning: config.reasoningMerge,
   });
 
@@ -457,7 +462,7 @@ export function createResponsesAdapter(body) {
       const { status, details } = statusFrom(finishReason);
       return buildResponse({
         id, model: chatBody?.model || payload.model, createdAt, output, usage,
-        context, status, details,
+        context, status, details, meta,
       });
     },
   };

@@ -1,11 +1,29 @@
 // Central env loading + fail-fast validation.
 // The proxy refuses to start with a missing/weak key instead of running exposed.
+import fs from 'node:fs';
+
 const positiveInt = (raw, fallback) => {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? n : fallback;
 };
 // 0 是合法值（例如关闭 ping）；其余负值/非法值回退默认。
 const nonNegativeInt = (raw, fallback) => (raw === '0' ? 0 : positiveInt(raw, fallback));
+
+// 模型能力元数据：内联 JSON 或文件二选一；非法内容直接拒绝启动。
+function loadModelMeta() {
+  const file = process.env.PROXY_MODEL_META_FILE;
+  let raw = process.env.PROXY_MODEL_META;
+  try {
+    if (file) raw = fs.readFileSync(file, 'utf8');
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('must be a JSON object');
+    return parsed;
+  } catch (e) {
+    console.error(`[config] PROXY_MODEL_META${file ? `_FILE=${file}` : ''} is invalid: ${String(e.message || e)}`);
+    process.exit(1);
+  }
+}
 
 export const config = {
   port: Number(process.env.PROXY_PORT || 9001),
@@ -83,6 +101,19 @@ export const config = {
   quotaCacheMs: positiveInt(process.env.PROXY_QUOTA_CACHE_MS, 30_000),
   // charge API 基址：生产固定为 CNB，测试可指向本地 mock。
   quotaBase: process.env.PROXY_QUOTA_BASE || 'https://api.cnb.cool',
+  // 上下文占用与可观测性：估算只用于显示；Credit 速率仅作粗估。
+  contextEstimate: process.env.PROXY_CONTEXT_ESTIMATE !== '0',
+  contextErrorHint: process.env.PROXY_CONTEXT_ERROR_HINT !== '0',
+  errorDetails: process.env.PROXY_ERROR_DETAILS !== '0',
+  shapeMemory: process.env.PROXY_SHAPE_MEMORY !== '0',
+  shapeMemoryTtlMs: positiveInt(process.env.PROXY_SHAPE_MEMORY_TTL_MS, 900_000),
+  shapeMemoryMax: positiveInt(process.env.PROXY_SHAPE_MEMORY_MAX, 256),
+  creditRate: (() => {
+    const n = Number(process.env.PROXY_CREDIT_RATE || 23_000);
+    return Number.isFinite(n) && n > 0 ? n : 23_000;
+  })(),
+  model1mSuffix: process.env.PROXY_MODEL_1M_SUFFIX === '1',
+  modelMeta: loadModelMeta(),
   upstreamUrl: '',
 };
 
@@ -116,6 +147,8 @@ for (const [key, env] of [
   ['signatureMaxEntries', 'PROXY_SIGNATURE_MAX'],
   ['signatureTtlMs', 'PROXY_SIGNATURE_TTL_MS'],
   ['quotaCacheMs', 'PROXY_QUOTA_CACHE_MS'],
+  ['shapeMemoryTtlMs', 'PROXY_SHAPE_MEMORY_TTL_MS'],
+  ['shapeMemoryMax', 'PROXY_SHAPE_MEMORY_MAX'],
 ]) {
   if (!Number.isFinite(config[key]) || config[key] <= 0) {
     console.error(`[config] ${env} must be a positive number, got "${process.env[env]}". Refusing to start.`);

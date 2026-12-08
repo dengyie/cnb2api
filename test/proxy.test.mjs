@@ -77,6 +77,23 @@ const mockServer = http.createServer((req, res) => {
       return;
     }
 
+    if (parsed.model === 'mock-context') {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'prompt is too long: 200000 > 131072', requestId: 'req_ctx' } }));
+      return;
+    }
+    if (parsed.model === 'mock-shape') {
+      if (parsed.output_config) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'unsupported output_config.effort', requestId: 'req_shape' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ id: 'shape1', model: 'mock-shape', choices: [{ delta: { content: 'ok' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 4, completion_tokens: 1 } })}\n\n`);
+      res.end();
+      return;
+    }
     if (parsed.model === 'mock-500') {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: { message: 'mock upstream boom' } }));
@@ -683,6 +700,48 @@ test('CNB2API_ALLOW_THINKING=1 → 思考开关透传到上游（逃生口）', 
   } finally {
     optIn.kill('SIGTERM');
   }
+});
+
+test('上下文超限：结构化错误、requestId 与模型窗口嗅探', async () => {
+  const r = await chat({ model: 'mock-context', messages: [{ role: 'user', content: 'long' }], stream: false });
+  assert.equal(r.status, 400);
+  const j = await r.json();
+  assert.equal(j.error.code, 'context_length_exceeded');
+  assert.equal(j.error.request_id, 'req_ctx');
+  assert.equal(j.error.context.limit, 131072);
+  const models = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/models`, { headers: { Authorization: `Bearer ${KEY}` } });
+  const mj = await models.json();
+  assert.equal(mj.data.find((m) => m.id === 'mock-context')?.context_window, 131072);
+
+  const ar = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/messages`, {
+    method: 'POST',
+    headers: { 'x-api-key': KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'mock-context', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(ar.status, 400);
+  const aj = await ar.json();
+  assert.equal(aj.error.type, 'request_too_large');
+  assert.equal(aj.error.request_id, 'req_ctx');
+  assert.equal(aj.error.context.limit, 131072);
+});
+
+test('形状拒绝：立即降级重试并记住该形状', async () => {
+  upstreamState.calls = 0;
+  const first = await chat({
+    model: 'mock-shape', output_config: { effort: 'high' },
+    messages: [{ role: 'user', content: 'hi' }], stream: false,
+  });
+  assert.equal(first.status, 200);
+  assert.equal(upstreamState.calls, 2, '首次被拒后立即降级重发');
+  assert.equal(upstreamState.lastBody.output_config, undefined);
+
+  upstreamState.calls = 0;
+  const second = await chat({
+    model: 'mock-shape', output_config: { effort: 'high' },
+    messages: [{ role: 'user', content: 'hi again' }], stream: false,
+  });
+  assert.equal(second.status, 200);
+  assert.equal(upstreamState.calls, 1, '记忆命中后首包即降级');
 });
 
 test('签名回填被 11159 拒绝后自动去掉签名重试', async () => {

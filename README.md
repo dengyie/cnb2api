@@ -10,7 +10,7 @@
 [![OpenAI](https://img.shields.io/badge/Protocol-OpenAI-412991.svg?style=flat-square&logo=openai&logoColor=white)](https://platform.openai.com/)
 [![OpenAI Responses](https://img.shields.io/badge/Protocol-OpenAI%20Responses-412991.svg?style=flat-square)](https://platform.openai.com/docs/api-reference/responses)
 [![Anthropic](https://img.shields.io/badge/Protocol-Anthropic%20Claude-D97706.svg?style=flat-square&logo=anthropic&logoColor=white)](https://docs.anthropic.com/)
-[![Tests](https://img.shields.io/badge/tests-147%20passed-brightgreen.svg?style=flat-square)]()
+[![Tests](https://img.shields.io/badge/tests-162%20passed-brightgreen.svg?style=flat-square)]()
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · [Core Features](#core-features) · [Architecture](#system-architecture) · [Quick Start](#quick-start) · [Claude Code Integration](#claude-code-integration) · [Quota Dashboard](#terminal-quota-dashboard)
 
@@ -52,6 +52,8 @@ CNB provides verified organizations with 500 to 1,166 AI Credits and 1,600 compu
 | **Responses Sessions** | `previous_response_id` / `store` without an upstream session API | Process-local LRU + TTL replays stored input/output items as chat messages; `store:false` and unknown ids fail cleanly instead of silently truncating context. |
 | **Compatibility Hardening** | Tool schemas, reasoning signatures and refusal filtering | Normalizes unusual tool schemas / tool choices, replays signed reasoning blocks with a 11159 retry, coalesces reasoning deltas and drops standalone `content_filter` refusals. |
 | **Three-Protocol Fidelity** | Media, tool exchange and reasoning across Chat / Responses / Messages | Forwards real images and text documents, repairs tool-call pairing and IDs, normalizes `reasoning` fields, maps effort/budget, and enriches usage / stop reasons with periodic stream pings. |
+| **Context Awareness** | Correct context-occupancy display | `message_start` carries a zero-dependency token estimate, `message_delta` backfills real upstream usage, `/v1/models` exposes context/output limits, and prompt-too-long errors become structured `context_length_exceeded` responses. |
+| **Operational Observability** | Per-model usage and actionable errors | `/usage` reports per-model tokens/requests plus a labeled Credit estimate; upstream `requestId`/`param` survive sanitization; rejected request shapes are remembered and stripped on later requests. |
 | **Outbound Neutralizer** | 3-layer anti-blocking defense | Rewrites client billing headers/prompts, normalizes `developer` to `system`, and implements an automated fallback ladder on HTTP 400/11128 rejections. |
 | **Zero-Dependency Core** | Minimal attack surface & instant cold start | Built strictly with Node.js 22+ built-in primitives (`fetch`, `ReadableStream`, `crypto.timingSafeEqual`), requiring no `npm install`. |
 | **v5.2 HA Self-Healing** | Zero static credentials & auto-registration | Workspace boots with ephemeral `CNB_TOKEN`, POSTs its new subdomain to `/ops/register`, and auto-reloads Nginx upstream configurations in ~2m 13s. |
@@ -223,6 +225,14 @@ npm run quota
 | `PROXY_STRIP_EMPTY_TOOLS` | `1` | Drop `tool_calls: []` deltas that prematurely end reasoning blocks in OpenAI-compatible clients. |
 | `PROXY_USAGE_DETAILS` | `1` | Expose cache read/write and reasoning-token details when upstream reports them. |
 | `PROXY_ANTHROPIC_PING_MS` | `15000` | Periodic Messages SSE ping interval; `0` keeps only the initial ping. |
+| `PROXY_MODEL_META` | None | JSON map of model capabilities, e.g. `{"deepseek-v4.1-flash":{"context_window":1000000,"max_output_tokens":8192}}`. |
+| `PROXY_MODEL_META_FILE` | None | Path to the same JSON map; takes precedence over `PROXY_MODEL_META`. |
+| `PROXY_CONTEXT_ESTIMATE` | `1` | Estimate input tokens for `message_start` / `count_tokens`; `0` reports 0. |
+| `PROXY_CONTEXT_ERROR_HINT` | `1` | Turn prompt-too-long into structured `context_length_exceeded` errors and sniff the limit. |
+| `PROXY_ERROR_DETAILS` | `1` | Preserve safe upstream `requestId` / `param` / `code` in error envelopes. |
+| `PROXY_SHAPE_MEMORY` | `1` | Remember explicitly rejected request shapes per model and strip them on later requests. |
+| `PROXY_CREDIT_RATE` | `23000` | Tokens per credit used for the labeled `/usage` estimate. |
+| `PROXY_MODEL_1M_SUFFIX` | `0` | Advertise ≥1M-context models with `[1m]` for Claude Code; the suffix is stripped upstream. |
 | `REGISTER_URL` | None (Optional) | Target relay endpoint (`/ops/register`) for dynamic registration. |
 | `REG_TOKEN` | None (Optional) | Shared secret token authorizing registration calls. |
 
@@ -253,6 +263,12 @@ Yes. `GET /quota` (same `PROXY_KEY`) returns the normalized credits / core-hours
 
 **Does real media forwarding always work upstream?**  
 It is best effort: image blocks are sent as OpenAI `image_url` parts and text documents as text. Non-text documents degrade to a labeled text note because the CNB chat endpoint has no generic file part. If the upstream rejects a payload, the existing error classification and retry ladder apply; `PROXY_ANTHROPIC_MEDIA=0` / `PROXY_RESPONSES_MEDIA=0` restore placeholders.
+
+**Why does Claude Code show a context percentage, and is it exact?**  
+The Messages adapter estimates input tokens at `message_start` (no tokenizer dependency) and replaces that number with the upstream's real `prompt_tokens` in `message_delta`. `/v1/models` also advertises `context_window` when configured or sniffed from a prompt-too-long error. The estimate is for display and auditing only, never for billing.
+
+**What happens when the prompt is too long?**  
+The gateway returns a structured `context_length_exceeded` error with `model`, `used` and `limit` (plus a safe `request_id`), so clients can ask you to compress the conversation instead of showing an opaque 400. The sniffed limit is reused for subsequent `/v1/models` responses.
 
 **Does this service violate CNB platform policies?**  
 No. CNB2API runs within your own authorized cloud workspace, calls documented platform completion APIs using platform-issued ephemeral tokens, and strictly consumes your own allocated organization quotas.

@@ -31,6 +31,7 @@ src/
 ├── responses.mjs  OpenAI Responses ⇄ chat adapter + in-memory response store
 ├── normalize.mjs  pure tool-schema / message-shape normalization
 ├── anthropic-shapes.mjs  shared pure conversion: media, tool pairing/IDs, reasoning, effort, usage/stop
+├── context-usage.mjs  zero-dep token estimate, model capability, context/errors/shape helpers
 ├── reasoning.mjs  signature capture/replay, reasoning coalescing, refusal filter
 ├── usage.mjs    per-boot token/request counters exposed at /usage
 ├── quota.mjs    CNB charge API client for the /quota route + CLI
@@ -233,6 +234,41 @@ WorkBuddy provider plugin, with no WorkBuddy login and no new upstream:
   `input_json_delta`. All of this is inert for Chat passthrough unless the
   corresponding adapter opts in.
 
+### Context occupancy and observability
+
+Claude Code derives its context percentage from `message_start.usage.input_tokens`.
+Since the CNB upstream reports `prompt_tokens` only at the end of a stream, the
+Messages adapter sends a zero-dependency heuristic estimate in `message_start`
+(CJK/emoji weight, per-message and tool-schema overhead, media placeholder) and
+replaces it with the real value in `message_delta` when the upstream usage chunk
+arrives. `/v1/messages/count_tokens` uses the same estimator; neither path
+pretends to be a tokenizer-exact count.
+
+Model capabilities (`context_window`, `max_output_tokens`, `reasoning_efforts`)
+live in `models.mjs` as optional record fields. Meta comes from
+`PROXY_MODEL_META` / `PROXY_MODEL_META_FILE` first, then prompt-too-long sniffing,
+and the old string-only `models-state.json` still loads. `/v1/models` adds these
+as non-standard fields. With `PROXY_MODEL_1M_SUFFIX=1`, models of at least 1M
+tokens are advertised with `[1m]` (the magpie trick for Claude Code) and the
+suffix is stripped before forwarding upstream.
+
+Upstream `prompt is too long: X > Y` / `maximum context length is Y` errors are
+converted into a structured `context_length_exceeded` error carrying the model,
+estimated used tokens and sniffed limit. Anthropic clients receive
+`request_too_large`, Responses clients receive `error.code`, and Chat clients
+keep an OpenAI-shaped envelope. Safe upstream fields (`requestId`, `param`,
+`code`, short message) are preserved under `error.request_id` / `error.param`;
+URLs, credentials and raw bodies are stripped.
+
+Rejected request shapes are remembered in a bounded, TTL'd process-local map:
+when the upstream explicitly attributes a 400 to `output_config`, thinking
+`display`, inner `system`, media parts, deferred tools or tool schemas, that
+shape is stripped from the current retry and from later requests for the same
+model. 11128/11159 and ordinary parameter errors never enter this memory.
+`/usage` now also reports per-model token/request/error totals and a labeled
+Credit estimate (`PROXY_CREDIT_RATE`), so long-running workspaces can audit
+consumption without a separate ledger.
+
 ### HTTP quota endpoint
 
 `GET /quota` reuses `quota.mjs` (`fetchQuota` + `normalize`) with `CNB_TOKEN`
@@ -266,10 +302,12 @@ connect timeout → 504, stream stall → idle watchdog, 11128 fingerprint rewri
 and the fallback ladder (fold / obfuscate / no retry for non-11128 400s),
 11159 signature retry, routing (`/health`, `/v1/models`, 404).
 `test/neutralize.test.mjs`, `test/normalize.test.mjs`,
-`test/anthropic-shapes.test.mjs` and `test/reasoning.test.mjs` cover the pure
-helpers; `test/responses.test.mjs` and `test/quota-route.test.mjs` exercise the
-new routes end-to-end against local mocks. `test/anthropic.test.mjs` covers
-Messages request/response/stream fidelity. Run with `node --test`.
+`test/anthropic-shapes.test.mjs`, `test/context-usage.test.mjs` and
+`test/reasoning.test.mjs` cover the pure helpers; `test/responses.test.mjs` and
+`test/quota-route.test.mjs` exercise the new routes end-to-end against local
+mocks. `test/anthropic.test.mjs` covers Messages request/response/stream
+fidelity, and `test/models.test.mjs` / `test/usage.test.mjs` cover capability
+records and per-model accounting. Run with `node --test`.
 
 ## 6. Non-goals
 

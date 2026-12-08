@@ -21,6 +21,11 @@ const mockServer = http.createServer((req, res) => {
     const parsed = JSON.parse(raw);
     state.lastBody = parsed;
     state.calls += 1;
+    if (parsed.model === 'mock-context') {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'prompt is too long: 200000 > 131072', requestId: 'req_ctx' } }));
+      return;
+    }
     const chunks = [];
     if (parsed.model === 'mock-tool') {
       chunks.push({ id: 'c1', model: parsed.model, choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"city"' } }] } }] });
@@ -63,6 +68,7 @@ test.before(async () => {
       ...process.env, PROXY_PORT: String(PROXY_PORT), PROXY_KEY: KEY, CNB_REPO_SLUG: 'test/repo',
       CNB_TOKEN: 'test-token', UPSTREAM_OVERRIDE: `http://127.0.0.1:${MOCK_PORT}`,
       PROXY_MODELS_STATE: STATE_PATH, PROXY_RESPONSES_TTL_MS: '60000',
+      PROXY_MODEL_META: JSON.stringify({ 'mock-model': { context_window: 131072, max_output_tokens: 8192 } }),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -176,6 +182,23 @@ test('未知 previous_response_id / item_reference / 非法 input → 400', asyn
     const j = await r.json();
     assert.equal(j.error.type, 'invalid_request_error');
   }
+});
+
+test('上下文超限：Responses error envelope 带 context 与 request_id', async () => {
+  const r = await responses({ model: 'mock-context', input: 'hi', store: false });
+  assert.equal(r.status, 400);
+  const j = await r.json();
+  assert.equal(j.error.code, 'context_length_exceeded');
+  assert.equal(j.error.request_id, 'req_ctx');
+  assert.equal(j.error.context.limit, 131072);
+});
+
+test('响应携带模型上下文窗口与输出上限', async () => {
+  const r = await responses({ model: 'mock-model', input: 'hi', store: false });
+  const j = await r.json();
+  assert.equal(j.context_window, 131072);
+  assert.equal(j.max_output_tokens, 8192);
+  assert.equal(j.usage.input_tokens, 10);
 });
 
 test('input_image / input_file 真实转发为 chat 多段 content', async () => {

@@ -5,10 +5,11 @@ import { checkAuth } from './auth.mjs';
 import { forward } from './proxy.mjs';
 import { log, newReqId } from './log.mjs';
 import { snapshot as usageSnapshot } from './usage.mjs';
-import { list as listModels } from './models.mjs';
+import { listWithMeta } from './models.mjs';
 import { fromAnthropicRequest, toAnthropicResponse, AnthropicStream, countTokensEstimate, frame, ProtocolError } from './anthropic.mjs';
 import { createResponsesAdapter, ResponsesProtocolError } from './responses.mjs';
 import { fetchQuota } from './quota.mjs';
+import { estimateTokens } from './context-usage.mjs';
 
 function send(res, status, body, extraHeaders = {}) {
   if (res.writableEnded || res.destroyed) return;
@@ -58,11 +59,16 @@ function sendAuthFailure(res, auth, reqId, path) {
 // OpenAI 形态错误体 → Anthropic error envelope（/v1/messages 专用；上游透传体只有 error.message 可靠）
 function anthropicError(status, body) {
   const message = body?.error?.message || `upstream error (HTTP ${status})`;
-  const type = status === 401 || status === 403 ? 'authentication_error'
+  let type = status === 401 || status === 403 ? 'authentication_error'
     : status === 429 ? 'rate_limit_error'
     : status >= 500 ? 'api_error'
     : 'invalid_request_error';
-  return { type: 'error', error: { type, message } };
+  if (body?.error?.code === 'context_length_exceeded') type = 'request_too_large';
+  const error = { type, message };
+  if (body?.error?.request_id) error.request_id = body.error.request_id;
+  if (body?.error?.param) error.param = body.error.param;
+  if (body?.error?.context) error.context = body.error.context;
+  return { type: 'error', error };
 }
 
 // Responses 协议错误体：协议校验错误回本地消息；上游错误只回安全分类，
@@ -71,15 +77,26 @@ function responsesProtocolError(message) {
   return { error: { message: String(message).slice(0, 300), type: 'invalid_request_error', param: null, code: null } };
 }
 
-function responsesUpstreamError(status) {
-  const type = status === 401 || status === 403 ? 'authentication_error'
+function responsesUpstreamError(status, body) {
+  const context = body?.error?.context;
+  const code = body?.error?.code || null;
+  const type = context ? 'invalid_request_error'
+    : status === 401 || status === 403 ? 'authentication_error'
     : status === 429 ? 'rate_limit_error'
     : status >= 500 ? 'server_error'
     : 'invalid_request_error';
-  const message = status === 429 ? 'upstream rate limited'
+  const message = context ? 'context length exceeded, compress or shorten the conversation'
+    : status === 429 ? 'upstream rate limited'
     : status >= 500 ? 'upstream error'
     : `upstream rejected request (HTTP ${status})`;
-  return { error: { message, type, param: null, code: null } };
+  return {
+    error: {
+      message, type, code,
+      param: body?.error?.param || null,
+      ...(body?.error?.request_id ? { request_id: body.error.request_id } : {}),
+      ...(context ? { context } : {}),
+    },
+  };
 }
 
 // 读请求体并校验 JSON；失败时已写响应并返回 null。envelope=true 时错误包 Anthropic 形态
@@ -142,7 +159,7 @@ async function handleResponses(req, res, reqId) {
     adapter.finish(); // 流式：forward 已等流结束，适配器此时能拿到完整 result
     return;
   }
-  if (out.status >= 400) return send(res, out.status, responsesUpstreamError(out.status));
+  if (out.status >= 400) return send(res, out.status, responsesUpstreamError(out.status, out.body));
   const body = adapter.finish(out.body); // 非流式：forward 已调用 transform.response
   return send(res, out.status, body);
 }
@@ -221,7 +238,7 @@ const server = http.createServer(async (req, res) => {
       const auth = checkAuth(req);
       if (!auth.ok) return sendAuthFailure(res, auth, reqId, req.url);
       // 优先返回嗅探到的上游真实模型名；尚无样本时回退 PROXY_MODELS（见 models.mjs）
-      return send(res, 200, { object: 'list', data: listModels().map((id) => ({ id, object: 'model', owned_by: 'cnb' })) });
+      return send(res, 200, { object: 'list', data: listWithMeta() });
     }
 
     if (req.method === 'POST' && req.url.split('?')[0].endsWith('/chat/completions')) {
@@ -279,6 +296,7 @@ const server = http.createServer(async (req, res) => {
           model: clientModel, requestId,
           mergeReasoning: config.reasoningMerge,
           usageDetails: config.usageDetails,
+          estimatedInputTokens: config.contextEstimate ? estimateTokens(openaiPayload) : 0,
         }),
         frame,
         pingMs: config.anthropicPingMs,

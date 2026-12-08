@@ -372,6 +372,23 @@ test('响应转换：stop_reason 映射 length→max_tokens、stop→end_turn、
   assert.deepEqual(mk('stop').content, [{ type: 'text', text: '' }]);
 });
 
+test('流式 usage：message_start 显示估算 input_tokens，message_delta 用真实 usage 回填', () => {
+  const s = new AnthropicStream({ requestId: 'u1', estimatedInputTokens: 1234 });
+  const startEvents = s.feed({ choices: [{ delta: { content: 'x' } }] });
+  const start = startEvents.find((e) => e.event === 'message_start');
+  assert.equal(JSON.parse(start.data).message.usage.input_tokens, 1234);
+
+  s.feed({ usage: { prompt_tokens: 2000, completion_tokens: 3 } });
+  const md = s.end().find((e) => e.event === 'message_delta');
+  assert.equal(JSON.parse(md.data).usage.input_tokens, 2000);
+  assert.equal(JSON.parse(md.data).usage.output_tokens, 3);
+
+  const noUsage = new AnthropicStream({ requestId: 'u2', estimatedInputTokens: 77 });
+  noUsage.feed({ choices: [{ delta: { content: 'y' } }] });
+  const md2 = noUsage.end().find((e) => e.event === 'message_delta');
+  assert.equal(JSON.parse(md2.data).usage.input_tokens, 77);
+});
+
 // ---------------------------------------------------------------------------
 // 流式状态机
 // ---------------------------------------------------------------------------

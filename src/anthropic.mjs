@@ -31,6 +31,7 @@ import { neutralize } from './neutralize.mjs';
 import { ensureThinkingBudget, DEFAULT_THINKING_MIN_TOKENS, DEFAULT_THINKING_MAX_TOKENS } from './thinking.mjs';
 import { mergeExtraFields, ReasoningCoalescer } from './reasoning.mjs';
 import { mapToolName, normalizeTools as normalizeToolList } from './normalize.mjs';
+import { estimateTokens } from './context-usage.mjs';
 import {
   anthropicBlockParts, joinContent, repairToolPairing, applyToolIdSafety, restoreToolId,
   normalizeEffort, resolveEffort, thinkingDisabled, ensureStubTools,
@@ -302,9 +303,10 @@ export function toAnthropicResponse(body, {
 // ---------------------------------------------------------------------------
 
 export class AnthropicStream {
-  constructor({ model, requestId, mergeReasoning = true, usageDetails = true }) {
+  constructor({ model, requestId, mergeReasoning = true, usageDetails = true, estimatedInputTokens = 0 }) {
     this.model = model || 'claude-code';
     this.requestId = requestId;
+    this.estimatedInputTokens = Number.isFinite(estimatedInputTokens) && estimatedInputTokens > 0 ? Math.ceil(estimatedInputTokens) : 0;
     this.started = false;
     this.finished = false;
     this.usageDetails = usageDetails;
@@ -341,7 +343,7 @@ export class AnthropicStream {
           content: [],
           stop_reason: null,
           stop_sequence: null,
-          usage: { input_tokens: 0, output_tokens: 0 },
+          usage: { input_tokens: this.estimatedInputTokens, output_tokens: 0 },
         },
       }));
       this.out.push(evt('ping', { type: 'ping' }));
@@ -410,7 +412,11 @@ export class AnthropicStream {
     this.out.push(evt('message_delta', {
       type: 'message_delta',
       delta: { stop_reason: normalizeStopReason(this.stopReason), stop_sequence: this.stopSequence || null },
-      usage: { output_tokens: this.usage?.completion_tokens || 0 },
+      usage: {
+        // 上游 usage 最后才到：有真实 prompt_tokens 就回填，否则沿用 message_start 的估算值。
+        input_tokens: this.usage?.prompt_tokens || this.estimatedInputTokens,
+        output_tokens: this.usage?.completion_tokens || 0,
+      },
     }));
     this.out.push(evt('message_stop', { type: 'message_stop' }));
     return [...head, ...this.out];
@@ -511,16 +517,8 @@ function evt(event, data) {
 // ---------------------------------------------------------------------------
 
 export function countTokensEstimate(body) {
-  let chars = 0;
-  const walk = (v) => {
-    if (typeof v === 'string') chars += v.length;
-    else if (Array.isArray(v)) v.forEach(walk);
-    else if (v && typeof v === 'object') Object.values(v).forEach(walk);
-  };
-  walk(body.system);
-  walk(body.messages);
-  walk(body.tools);
-  return { input_tokens: Math.ceil(chars / 4) };
+  // 与 message_start 的估算共用同一启发式；不伪装成 tokenizer 精确值。
+  return { input_tokens: estimateTokens(body) };
 }
 
 // SSE 帧序列化（Anthropic 事件流格式）
