@@ -62,8 +62,38 @@ const mockServer = http.createServer((req, res) => {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: { message: 'bad parameter', code: 'invalid_request' } }));
       return;
+    } else if (parsed.model === 'mock-sign') {
+      // 签名型上游：历史 assistant 带了 extra_fields 就判 11159；去掉后正常回包
+      if ((parsed.messages || []).some((m) => m?.extra_fields)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 11159, msg: 'Invalid `signature` in `thinking` block' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ id: 'cs1', model: 'mock-sign', choices: [{ delta: { reasoning_content: 'reason', extra_fields: { reasoning_detail: { content_signature: 'sig_x', text: 'reason' } } } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'signed answer' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } })}\n\n`);
+      res.end();
+      return;
     }
 
+    if (parsed.model === 'mock-context') {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'prompt is too long: 200000 > 131072', requestId: 'req_ctx' } }));
+      return;
+    }
+    if (parsed.model === 'mock-shape') {
+      if (parsed.output_config) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'unsupported output_config.effort', requestId: 'req_shape' } }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ id: 'shape1', model: 'mock-shape', choices: [{ delta: { content: 'ok' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 4, completion_tokens: 1 } })}\n\n`);
+      res.end();
+      return;
+    }
     if (parsed.model === 'mock-500') {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: { message: 'mock upstream boom' } }));
@@ -131,7 +161,7 @@ async function waitPort(port, timeoutMs = 5000) {
 function startProxy(env = {}) {
   return spawn(process.execPath, ['src/server.mjs'], {
     cwd: fileURLToPath(new URL('..', import.meta.url)),
-    env: { ...process.env, PROXY_PORT: String(PROXY_PORT), PROXY_KEY: KEY, CNB_REPO_SLUG: 'test/repo', CNB_TOKEN: 'test-token', UPSTREAM_OVERRIDE: `http://127.0.0.1:${MOCK_PORT}`, PROXY_UPSTREAM_TIMEOUT_MS: '400', PROXY_IDLE_TIMEOUT_MS: '400', PROXY_MODELS_STATE: STATE_PATH, ...env },
+    env: { ...process.env, PROXY_PORT: String(PROXY_PORT), PROXY_KEY: KEY, CNB_REPO_SLUG: 'test/repo', CNB2API_ALLOW_THINKING: '0', CNB_TOKEN: 'test-token', UPSTREAM_OVERRIDE: `http://127.0.0.1:${MOCK_PORT}`, PROXY_UPSTREAM_TIMEOUT_MS: '400', PROXY_IDLE_TIMEOUT_MS: '400', PROXY_MODELS_STATE: STATE_PATH, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 }
@@ -182,7 +212,8 @@ test('models: 响应嗅探真实上游模型名后 /v1/models 返回它', async 
   const m = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/models`, { headers: { Authorization: `Bearer ${KEY}` } });
   const mj = await m.json();
   const ids = mj.data.map((d) => d.id);
-  assert.deepEqual(ids, ['mock-model'], 'once sniffed, only the real upstream model should be advertised');
+  assert.equal(ids[0], 'mock-model', 'sniffed model must come first');
+  assert.ok(ids.includes('deepseek-v4.1-flash'), 'static WorkBuddy catalog should fill the list');
 });
 
 test('models: 流式响应同样触发嗅探', async () => {
@@ -670,4 +701,68 @@ test('CNB2API_ALLOW_THINKING=1 → 思考开关透传到上游（逃生口）', 
   } finally {
     optIn.kill('SIGTERM');
   }
+});
+
+test('上下文超限：结构化错误、requestId 与模型窗口嗅探', async () => {
+  const r = await chat({ model: 'mock-context', messages: [{ role: 'user', content: 'long' }], stream: false });
+  assert.equal(r.status, 400);
+  const j = await r.json();
+  assert.equal(j.error.code, 'context_length_exceeded');
+  assert.equal(j.error.request_id, 'req_ctx');
+  assert.equal(j.error.context.limit, 131072);
+  const models = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/models`, { headers: { Authorization: `Bearer ${KEY}` } });
+  const mj = await models.json();
+  assert.equal(mj.data.find((m) => m.id === 'mock-context')?.context_window, 131072);
+
+  const ar = await fetch(`http://127.0.0.1:${PROXY_PORT}/v1/messages`, {
+    method: 'POST',
+    headers: { 'x-api-key': KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'mock-context', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] }),
+  });
+  assert.equal(ar.status, 400);
+  const aj = await ar.json();
+  assert.equal(aj.error.type, 'request_too_large');
+  assert.equal(aj.error.request_id, 'req_ctx');
+  assert.equal(aj.error.context.limit, 131072);
+});
+
+test('形状拒绝：立即降级重试并记住该形状', async () => {
+  upstreamState.calls = 0;
+  const first = await chat({
+    model: 'mock-shape', output_config: { effort: 'high' },
+    messages: [{ role: 'user', content: 'hi' }], stream: false,
+  });
+  assert.equal(first.status, 200);
+  assert.equal(upstreamState.calls, 2, '首次被拒后立即降级重发');
+  assert.equal(upstreamState.lastBody.output_config, undefined);
+
+  upstreamState.calls = 0;
+  const second = await chat({
+    model: 'mock-shape', output_config: { effort: 'high' },
+    messages: [{ role: 'user', content: 'hi again' }], stream: false,
+  });
+  assert.equal(second.status, 200);
+  assert.equal(upstreamState.calls, 1, '记忆命中后首包即降级');
+});
+
+test('签名回填被 11159 拒绝后自动去掉签名重试', async () => {
+  // 先让代理从回复里学到签名（extra_fields 由本轮流式 delta 聚合入库）
+  const first = await chat({ model: 'mock-sign', messages: [{ role: 'user', content: 'same question' }], stream: false });
+  assert.equal(first.status, 200);
+  await first.json();
+
+  upstreamState.calls = 0;
+  const second = await chat({
+    model: 'mock-sign',
+    messages: [
+      { role: 'user', content: 'same question' },
+      { role: 'assistant', content: 'signed answer' },
+      { role: 'user', content: 'follow up' },
+    ],
+    stream: false,
+  });
+  assert.equal(second.status, 200);
+  const j = await second.json();
+  assert.equal(j.choices[0].message.content, 'signed answer');
+  assert.equal(upstreamState.calls, 2, '11159 一次 → 去掉签名重发一次');
 });

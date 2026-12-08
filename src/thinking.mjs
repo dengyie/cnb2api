@@ -18,6 +18,9 @@ export const DEFAULT_THINKING_MAX_TOKENS = 64_000;
 // 不会路由到 thinking 变体（2026-11-09 线上实测：三种命名单独发 reasoningChars=0，
 // 只有 reasoning_effort 非 none 时上游才产出 reasoning_content）。
 export const DEFAULT_THINKING_EFFORT = 'medium';
+// WorkBuddy/magpie 的实测边界：<=1024 token 的标题/分类请求若放行思考，推理会
+// 吃光预算、正文为空。此类请求无论开关如何都剥除思考，保护回答可用性。
+export const SMALL_BUDGET_TOKENS = 1024;
 
 // Anthropic 只有 thinking.budget_tokens、没有强度字段。上游要 reasoning_effort
 // 才会切 thinking 变体，所以按预算档位折算（预算本身另有 max_tokens 叠加）。
@@ -106,6 +109,9 @@ export function applyThinkingPolicy(payload, {
   extraTokens = 0,
 } = {}) {
   if (!thinkingRequested(payload)) return payload;
+  const key = 'max_completion_tokens' in payload ? 'max_completion_tokens' : 'max_tokens';
+  const budget = Number(payload[key]);
+  if (Number.isFinite(budget) && budget > 0 && budget <= SMALL_BUDGET_TOKENS) return stripThinking(payload);
   if (!allowThinking) return stripThinking(payload);
   const withEffort = ensureThinkingEffort(payload);
   return ensureThinkingBudget(withEffort, { minTokens, maxTokens, extraTokens });

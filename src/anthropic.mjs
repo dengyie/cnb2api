@@ -13,14 +13,6 @@
 //   裁剪：请求侧 thinking/redacted_thinking 块丢弃（上游无对应概念）；响应侧
 //         reasoning_content → thinking 块回传；document/未知块降级占位符保序
 
-const STOP_REASON_MAP = {
-  'stop': 'end_turn',
-  'length': 'max_tokens',
-  'tool_calls': 'tool_use',
-  'function_call': 'tool_use',
-  'content_filter': 'refusal',
-};
-
 export class ProtocolError extends Error {
   constructor(message, status = 400) {
     super(message);
@@ -36,12 +28,23 @@ export class ProtocolError extends Error {
 // 让 /v1/messages 的单元测试直接覆盖到；proxy.mjs 在 fetch 前还会再跑一遍
 // （幂等），保证 /v1/chat/completions 透传路径同样被覆盖。
 import { neutralize } from './neutralize.mjs';
-import { ensureThinkingBudget, effortForBudget, DEFAULT_THINKING_MIN_TOKENS, DEFAULT_THINKING_MAX_TOKENS } from './thinking.mjs';
+import { ensureThinkingBudget, DEFAULT_THINKING_MIN_TOKENS, DEFAULT_THINKING_MAX_TOKENS } from './thinking.mjs';
+import { mergeExtraFields, ReasoningCoalescer } from './reasoning.mjs';
+import { mapToolName, normalizeTools as normalizeToolList } from './normalize.mjs';
+import { estimateTokens } from './context-usage.mjs';
+import {
+  anthropicBlockParts, joinContent, repairToolPairing, applyToolIdSafety, restoreToolId,
+  normalizeEffort, resolveEffort, thinkingDisabled, ensureStubTools,
+  anthropicUsageFrom, normalizeStopReason, sealedExtraFields, sealedFromExtraFields,
+} from './anthropic-shapes.mjs';
 
 export function fromAnthropicRequest(body, {
   allowThinking = false,
   thinkingMinTokens = DEFAULT_THINKING_MIN_TOKENS,
   thinkingMaxTokens = DEFAULT_THINKING_MAX_TOKENS,
+  shapeFix = true,
+  media = true,
+  toolIdSafe = true,
 } = {}) {
   if (!body || typeof body !== 'object') throw new ProtocolError('request body must be a JSON object');
   if (!Array.isArray(body.messages) || body.messages.length === 0) {
@@ -63,22 +66,35 @@ export function fromAnthropicRequest(body, {
   if (body.top_p !== undefined) out.top_p = body.top_p;
   if (Array.isArray(body.stop_sequences) && body.stop_sequences.length) out.stop = body.stop_sequences;
 
-  // system：Anthropic 是顶级字段，OpenAI 塞进 messages[0]
-  const systemText = normalizeSystem(body.system);
+  // system：Anthropic 是顶级字段，OpenAI 塞进 messages[0]。形状修复开启时，
+  // 内嵌 system 消息也上提到这里（magpie withSystemOnTop），避免上游中途 system 被拒。
+  let systemText = normalizeSystem(body.system);
+  if (shapeFix) {
+    for (const m of body.messages) {
+      if (m?.role !== 'system') continue;
+      const t = typeof m.content === 'string' ? m.content
+        : Array.isArray(m.content) ? m.content.map((b) => (typeof b === 'string' ? b : b?.text || '')).join('') : '';
+      if (t) systemText += (systemText ? '\n' : '') + t;
+    }
+  }
   const messages = [];
   if (systemText) messages.push({ role: 'system', content: neutralize(systemText) });
 
   for (const m of body.messages) {
-    // system 角色虽非 Anthropic 规范，但真实客户端（claude code 部分版本/new-api 转发链）
-    // 会直接塞进 messages；上游 OpenAI 端点原生支持，按序透传即可。
-    // developer 是 OpenAI 新版 system 别名（DSH 等新客户端会发），统一降级成
-    // system：既避免 400，也满足上游「首条必须是 system」的形状要求。
     if (!m || (m.role !== 'user' && m.role !== 'assistant' && m.role !== 'system' && m.role !== 'developer')) {
       throw new ProtocolError(`messages[].role: unsupported role ${JSON.stringify(m?.role)}`);
     }
-    messages.push(...convertMessage(m.role === 'developer' ? { ...m, role: 'system' } : m));
+    if (shapeFix && m.role === 'system') continue; // 已上提
+    // developer 是 OpenAI 新版 system 别名，统一降级成 system。
+    const role = m.role === 'developer' ? 'system' : m.role;
+    messages.push(...convertMessage(role === m.role ? m : { ...m, role }, { media }));
   }
-  out.messages = messages;
+  const idMap = new Map();
+  let normalized = repairToolPairing(messages, { enabled: shapeFix });
+  normalized = applyToolIdSafety(normalized, idMap, { enabled: toolIdSafe });
+  out.messages = normalized;
+  // 映射只在本进程内用于回包还原；不可枚举，避免被 JSON.stringify 发给上游。
+  Object.defineProperty(out, 'idMap', { value: idMap, enumerable: false });
 
   if (Array.isArray(body.tools) && body.tools.length) {
     out.tools = body.tools.map((t, i) => {
@@ -90,31 +106,30 @@ export function fromAnthropicRequest(body, {
         function: { name: t.name, description: t.description || '', parameters: t.input_schema || { type: 'object' } },
       };
     });
+    if (shapeFix) out.tools = normalizeToolList(out.tools).tools;
   }
+  if (shapeFix) ensureStubTools(out, out.messages);
   if (body.tool_choice) {
     const tc = convertToolChoice(body.tool_choice);
     if (tc) out.tool_choice = tc;
   }
 
-  // 思考开关（默认丢弃，见下）：Anthropic 用 thinking:{type,budget_tokens} 表达，
-  // 上游 OpenAI 端点认 thinking:{type:enabled} + reasoning_effort。仅当部署显式开启
-  // CNB2API_ALLOW_THINKING=1 时映射透传；默认丢弃，理由见 src/thinking.mjs。
-  // budget_tokens 上游没有对应字段，只能折进 max_tokens：thinking 变体的推理与
-  // 正文共享同一个预算，不叠加的话推理会吃光预算、正文为空（2026-10-04 生产抓帧）。
+  // 思考开关：默认丢弃（理由见 src/thinking.mjs）；显式开启时按 magpie 的优先级
+  // output_config.effort > message 级 effort > thinking.effort > budget_tokens 折算，
+  // xhigh 按 CNB 兼容性收敛为 high，display 白名单归一后不发给上游。
   if (allowThinking && body.thinking && typeof body.thinking === 'object'
-    && body.thinking.type === 'enabled') {
+    && body.thinking.type === 'enabled' && !thinkingDisabled(body)) {
     out.thinking = { type: 'enabled' };
-    if (typeof body.thinking.effort === 'string') out.reasoning_effort = body.thinking.effort;
-    // 上游只认 reasoning_effort：只有 budget_tokens 时按档位折算强度，
-    // 否则 thinking:{type:enabled} 发过去只是叫了个名字，不切变体
-    else if (typeof body.reasoning_effort !== 'string') {
-      out.reasoning_effort = effortForBudget(body.thinking.budget_tokens);
-    }
+    const effort = resolveEffort(body, body.messages);
+    if (effort) out.reasoning_effort = effort;
+    else if (typeof body.reasoning_effort === 'string') out.reasoning_effort = normalizeEffort(body.reasoning_effort);
     const budget = Number(body.thinking.budget_tokens);
+    // budget 与正文共享 max_tokens：先按当前预算截顶，避免推理吃光正文（magpie 规则）。
+    const capped = Number.isFinite(budget) && budget > 0 ? Math.min(budget, Math.max(0, out.max_tokens - 1024)) : 0;
     Object.assign(out, ensureThinkingBudget(out, {
       minTokens: thinkingMinTokens,
       maxTokens: thinkingMaxTokens,
-      extraTokens: Number.isFinite(budget) && budget > 0 ? budget : 0,
+      extraTokens: capped,
     }));
   }
   return out;
@@ -130,68 +145,73 @@ function normalizeSystem(system) {
 }
 
 // 单条 Messages 消息 → 0..n 条 OpenAI 消息（tool_result 拆成独立 tool 消息）
-function convertMessage(m) {
-  // content 缺失/null（部分转发链只带 role 占位）：按空 content 处理
+function convertMessage(m, { media = true } = {}) {
   if (m.content === undefined || m.content === null) return [{ role: m.role, content: '' }];
-
-  // 纯字符串 content：直接映射
   if (typeof m.content === 'string') return [{ role: m.role, content: neutralize(m.content) }];
-
   if (!Array.isArray(m.content)) throw new ProtocolError(`messages[].content: unsupported shape (${typeof m.content})`);
-
-  if (m.role === 'assistant') {
-    return convertAssistantBlocks(m.content);
-  }
-  return convertUserBlocks(m.content, m.role);
+  return m.role === 'assistant'
+    ? convertAssistantBlocks(m.content, { media })
+    : convertUserBlocks(m.content, m.role, { media });
 }
 
-// assistant：text 块拼 content；tool_use 块拼 tool_calls；thinking 块丢弃（上游不消费）
-function convertAssistantBlocks(blocks) {
-  const text = [];
+function neutralizeContent(content) {
+  if (typeof content === 'string') return neutralize(content);
+  if (!Array.isArray(content)) return content;
+  return content.map((p) => (p?.type === 'text' ? { ...p, text: neutralize(p.text || '') } : p));
+}
+
+// assistant：text/图片块拼 content；tool_use 块拼 tool_calls。
+// 带签名（或 sealed 数据）的 thinking 块连签名一起回传；无签名块上游不消费，丢弃。
+function convertAssistantBlocks(blocks, { media = true } = {}) {
+  const parts = [];
   const toolCalls = [];
+  const reasoning = [];
+  let extraFields = null;
   for (const b of blocks) {
-    if (b?.type === 'text') text.push(b.text || '');
-    else if (b?.type === 'thinking') { /* 上游无对应概念，丢弃 */ }
-    else if (b?.type === 'tool_use') {
+    if (b?.type === 'thinking') {
+      if (typeof b.signature === 'string' && b.signature) {
+        reasoning.push(b.thinking || '');
+        extraFields = mergeExtraFields(extraFields, {
+          reasoning_detail: { content_signature: b.signature, text: b.thinking || '' },
+        });
+      }
+    } else if (b?.type === 'redacted_thinking' && typeof b.data === 'string' && b.data) {
+      extraFields = mergeExtraFields(extraFields, sealedExtraFields(b.data));
+    } else if (b?.type === 'tool_use') {
       toolCalls.push({
         id: b.id || `call_${toolCalls.length}`,
         type: 'function',
-        // arguments 同样过改写：会话回放里模型生成的工具参数可能携带被拦短语
         function: { name: b.name || '', arguments: neutralize(safeJsonStringify(b.input)) },
       });
-    } else if (b?.type === 'redacted_thinking') { /* 丢弃 */ }
+    } else {
+      parts.push(...anthropicBlockParts(b, { media }));
+    }
   }
-  const msg = { role: 'assistant', content: neutralize(text.join('')) };
+  const msg = { role: 'assistant', content: neutralizeContent(joinContent(parts)) };
+  if (reasoning.length) msg.reasoning_content = reasoning.join('');
+  if (extraFields) msg.extra_fields = extraFields;
   if (toolCalls.length) msg.tool_calls = toolCalls;
   return [msg];
 }
 
 // 非 assistant 消息（user/system）→ 0..n 条 OpenAI 消息（tool_result 拆成独立 tool 消息）
-// role 由调用方传入：字符串 content 的 system 路径与块数组路径保持同一角色，不再降级
-function convertUserBlocks(blocks, role = 'user') {
+function convertUserBlocks(blocks, role = 'user', { media = true } = {}) {
   const out = [];
-  const textParts = [];
+  let parts = [];
   const flushText = () => {
-    if (textParts.length) {
-      out.push({ role, content: neutralize(textParts.join('')) });
-      textParts.length = 0;
+    if (parts.length) {
+      out.push({ role, content: neutralizeContent(joinContent(parts)) });
+      parts = [];
     }
   };
   for (const b of blocks) {
-    if (b?.type === 'text') {
-      textParts.push(b.text || '');
-    } else if (b?.type === 'tool_result') {
+    if (b?.type === 'tool_result') {
       flushText();
-      out.push({ role: 'tool', tool_call_id: b.tool_use_id || '', content: neutralize(toolResultContent(b)) });
-    } else if (b?.type === 'image') {
-      textParts.push(imageToDataUrl(b));
-    } else if (b?.type === 'document' || b?.type === 'thinking' || b?.type === 'redacted_thinking') {
-      // 上游无对应概念：document 降级为文件名占位，thinking 丢弃
-      if (b?.type === 'document') textParts.push(`[document: ${b?.source?.media_type || 'unknown'}]`);
+      out.push({ role: 'tool', tool_call_id: b.tool_use_id || '', content: neutralizeContent(toolResultContent(b, { media })) });
+    } else if (b?.type === 'thinking' || b?.type === 'redacted_thinking') {
+      continue; // 用户侧思考块上游无对应概念
     } else {
-      // 未知块类型不拒：Anthropic 是前向兼容协议（客户端可能带更新的块类型），
-      // 降级为类型占位符保序通过，与 document/thinking 同一处理哲学
-      textParts.push(`[${b?.type || 'unknown'} block]`);
+      parts.push(...anthropicBlockParts(b, { media }));
     }
   }
   flushText();
@@ -199,32 +219,23 @@ function convertUserBlocks(blocks, role = 'user') {
   return out;
 }
 
-function toolResultContent(b) {
+function toolResultContent(b, { media = true } = {}) {
   const c = b.content;
   if (c === undefined || c === null) return '';
   if (typeof c === 'string') return c;
   if (Array.isArray(c)) {
-    return c.map((p) => {
-      if (typeof p === 'string') return p;
-      if (p?.type === 'text') return p.text || '';
-      if (p?.type === 'image') return imageToDataUrl(p);
-      return '';
-    }).join('');
+    const parts = [];
+    for (const p of c) {
+      if (typeof p === 'string') parts.push({ type: 'text', text: p });
+      else if (plain(p)) parts.push(...anthropicBlockParts(p, { media }));
+    }
+    return joinContent(parts);
   }
   return JSON.stringify(c);
 }
 
-function imageToDataUrl(b) {
-  const src = b?.source;
-  if (src?.type === 'base64' && src.media_type && src.data) {
-    return `[image: data:${src.media_type};base64,<${String(src.data).length} base64 chars>]`;
-  }
-  if (src?.type === 'url' && src.url) {
-    // Anthropic 3.5+ 支持 url source；OpenAI 兼容端一般吃 data URL，占位最稳
-    return `[image: ${src.url}]`;
-  }
-  // 未知/残缺 source 不拒（同前向兼容哲学）：给文本占位保序通过
-  return '[image: unsupported source]';
+function plain(v) {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
 }
 
 function convertToolChoice(tc) {
@@ -240,22 +251,31 @@ function convertToolChoice(tc) {
 // 响应侧：OpenAI 聚合对象 → Messages（非流式）
 // ---------------------------------------------------------------------------
 
-export function toAnthropicResponse(body, { model, requestId }) {
+export function toAnthropicResponse(body, {
+  model, requestId, nameMap = {}, idMap = null, stopSequence = null, usageDetails = true,
+}) {
   const choice = body?.choices?.[0] || {};
   const msg = choice.message || {};
-  const usage = body.usage || {};
+  const signature = msg.extra_fields?.reasoning_detail?.content_signature;
+  const sealed = sealedFromExtraFields(msg.extra_fields);
 
   const content = [];
-  if (msg.reasoning_content) content.push({ type: 'thinking', thinking: msg.reasoning_content });
+  if (sealed) content.push({ type: 'redacted_thinking', data: sealed });
+  else if (msg.reasoning_content) {
+    const block = { type: 'thinking', thinking: msg.reasoning_content };
+    if (signature) block.signature = signature;
+    content.push(block);
+  }
   if (typeof msg.content === 'string' ? msg.content.length : msg.content) {
     content.push({ type: 'text', text: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content) });
   }
   for (const tc of msg.tool_calls || []) {
+    const input = safeJsonParse(tc.function?.arguments || '{}');
     content.push({
       type: 'tool_use',
-      id: tc.id || `toolu_${requestId}`,
-      name: tc.function?.name || '',
-      input: safeJsonParse(tc.function?.arguments || '{}'),
+      id: restoreToolId(tc.id || `toolu_${requestId}`, idMap),
+      name: mapToolName(tc.function?.name || '', nameMap),
+      input: plain(input) ? input : {},
     });
   }
   if (!content.length) content.push({ type: 'text', text: '' });
@@ -266,12 +286,9 @@ export function toAnthropicResponse(body, { model, requestId }) {
     role: 'assistant',
     model: model || body?.model || 'claude-code',
     content,
-    stop_reason: STOP_REASON_MAP[choice.finish_reason] || 'end_turn',
-    stop_sequence: null,
-    usage: {
-      input_tokens: usage.prompt_tokens || 0,
-      output_tokens: usage.completion_tokens || 0,
-    },
+    stop_reason: normalizeStopReason(choice.finish_reason),
+    stop_sequence: stopSequence || null,
+    usage: anthropicUsageFrom(body.usage, { details: usageDetails }),
   };
 }
 
@@ -286,11 +303,15 @@ export function toAnthropicResponse(body, { model, requestId }) {
 // ---------------------------------------------------------------------------
 
 export class AnthropicStream {
-  constructor({ model, requestId }) {
+  constructor({ model, requestId, mergeReasoning = true, usageDetails = true, estimatedInputTokens = 0 }) {
     this.model = model || 'claude-code';
     this.requestId = requestId;
+    this.estimatedInputTokens = Number.isFinite(estimatedInputTokens) && estimatedInputTokens > 0 ? Math.ceil(estimatedInputTokens) : 0;
     this.started = false;
     this.finished = false;
+    this.usageDetails = usageDetails;
+    this.idMap = null;
+    this.stopSequence = null;
     this.nextIndex = 0;
     // 已开启的 block：key → { index, type, started }；text/reasoning 各一块，
     // tool_calls 按 OpenAI 的 index 分块
@@ -298,12 +319,18 @@ export class AnthropicStream {
     this.stopReason = null;
     this.usage = null;
     this.out = []; // 待发送的 {event, data} 序列
+    this.coalescer = new ReasoningCoalescer({ enabled: mergeReasoning });
+    this.pendingSignature = null;
+    this.nameMap = {};
   }
 
   // 喂一个上游 OpenAI chunk（已 JSON.parse），返回待写事件数组
-  feed(chunk) {
+  feed(chunk, ctx = {}) {
     if (this.finished) return [];
     this.out.length = 0;
+    if (Object.keys(ctx.nameMap || {}).length) this.nameMap = ctx.nameMap;
+    if (ctx.idMap instanceof Map) this.idMap = ctx.idMap;
+    if (ctx.stopSequence) this.stopSequence = ctx.stopSequence;
     if (!this.started) {
       this.started = true;
       this.out.push(evt('message_start', {
@@ -316,7 +343,7 @@ export class AnthropicStream {
           content: [],
           stop_reason: null,
           stop_sequence: null,
-          usage: { input_tokens: 0, output_tokens: 0 },
+          usage: { input_tokens: this.estimatedInputTokens, output_tokens: 0 },
         },
       }));
       this.out.push(evt('ping', { type: 'ping' }));
@@ -327,7 +354,34 @@ export class AnthropicStream {
     if (!choice) return this.out; // usage-only 末 chunk 也要保证调用方可安全展开
     const d = choice.delta || {};
 
-    if (d.reasoning_content) this.deltaFor('thinking', 'thinking_delta', { thinking: d.reasoning_content });
+    const sealed = sealedFromExtraFields(d.extra_fields);
+    if (sealed && !this.openBlocks.has('sealed')) {
+      const b = { index: this.nextIndex++, type: 'redacted_thinking' };
+      this.openBlocks.set('sealed', b);
+      this.out.push(evt('content_block_start', {
+        type: 'content_block_start', index: b.index,
+        content_block: { type: 'redacted_thinking', data: sealed },
+      }));
+      this.out.push(evt('content_block_stop', { type: 'content_block_stop', index: b.index }));
+      this.openBlocks.delete('sealed'); // 原样块无需后续 delta
+    }
+    const signature = d.extra_fields?.reasoning_detail?.content_signature;
+    if (typeof signature === 'string' && signature && signature !== this.pendingSignature) {
+      this.pendingSignature = signature;
+      const thinking = this.openBlocks.get('thinking');
+      if (thinking) {
+        this.out.push(evt('content_block_delta', {
+          type: 'content_block_delta', index: thinking.index, delta: { type: 'signature_delta', signature },
+        }));
+      }
+    }
+    if (d.reasoning_content) {
+      // 块本身立刻开，只合并 delta：thinking 块必须早于后续 text 块（Anthropic 规范）
+      this.openBlock('thinking');
+      for (const piece of this.coalescer.push(d.reasoning_content)) {
+        this.deltaFor('thinking', 'thinking_delta', { thinking: piece });
+      }
+    }
     if (d.content) this.deltaFor('text', 'text_delta', { text: d.content });
     for (const tc of d.tool_calls || []) {
       this.toolDelta(tc);
@@ -337,8 +391,11 @@ export class AnthropicStream {
   }
 
   // 上游流正常结束：关闭所有块，补 message_delta + message_stop
-  end() {
+  end(ctx = {}) {
     if (this.finished) return [];
+    if (Object.keys(ctx.nameMap || {}).length) this.nameMap = ctx.nameMap;
+    if (ctx.idMap instanceof Map) this.idMap = ctx.idMap;
+    if (ctx.stopSequence) this.stopSequence = ctx.stopSequence;
     let head = [];
     if (!this.started) {
       // 上游 200 但零 data 事件：先补 message_start+ping 头部，再走统一收尾，
@@ -348,14 +405,38 @@ export class AnthropicStream {
     }
     this.finished = true;
     this.out.length = 0;
+    for (const piece of this.coalescer.flush()) {
+      this.deltaFor('thinking', 'thinking_delta', { thinking: piece });
+    }
     this.closeAllBlocks();
     this.out.push(evt('message_delta', {
       type: 'message_delta',
-      delta: { stop_reason: STOP_REASON_MAP[this.stopReason] || 'end_turn', stop_sequence: null },
-      usage: { output_tokens: this.usage?.completion_tokens || 0 },
+      delta: { stop_reason: normalizeStopReason(this.stopReason), stop_sequence: this.stopSequence || null },
+      usage: {
+        // 上游 usage 最后才到：有真实 prompt_tokens 就回填，否则沿用 message_start 的估算值。
+        input_tokens: this.usage?.prompt_tokens || this.estimatedInputTokens,
+        output_tokens: this.usage?.completion_tokens || 0,
+      },
     }));
     this.out.push(evt('message_stop', { type: 'message_stop' }));
     return [...head, ...this.out];
+  }
+
+  // 周期性 ping：只在 message_start 之后发，避免客户端拒绝流前事件。
+  ping() {
+    if (!this.started || this.finished) return [];
+    return [evt('ping', { type: 'ping' })];
+  }
+
+  // 响应头写出后的上游中断：安全 SSE error 事件，不泄漏上游原文。
+  error(status, body) {
+    if (!this.started || this.finished) return [];
+    const type = status === 401 || status === 403 ? 'authentication_error'
+      : status === 429 ? 'rate_limit_error'
+      : status >= 500 ? 'api_error'
+      : 'invalid_request_error';
+    const message = typeof body?.error?.message === 'string' ? body.error.message.slice(0, 200) : 'upstream stream error';
+    return [evt('error', { type: 'error', error: { type, message } })];
   }
 
   // 上游中途夭折：Anthropic 规范无 abort 事件，尽力收尾（客户端看到的是截断的完整消息）
@@ -364,15 +445,19 @@ export class AnthropicStream {
     return this.end();
   }
 
-  deltaFor(type, deltaEvent, partial) {
-    const key = type;
-    let block = this.openBlocks.get(key);
+  openBlock(type) {
+    let block = this.openBlocks.get(type);
     if (!block) {
       block = { index: this.nextIndex++, type };
-      this.openBlocks.set(key, block);
-      const snapshot = type === 'text' ? { type: 'text', text: '' } : { type: 'thinking', thinking: '', signature: null };
+      this.openBlocks.set(type, block);
+      const snapshot = type === 'text' ? { type: 'text', text: '' } : { type: 'thinking', thinking: '', ...(this.pendingSignature ? { signature: this.pendingSignature } : {}) };
       this.out.push(evt('content_block_start', { type: 'content_block_start', index: block.index, content_block: snapshot }));
     }
+    return block;
+  }
+
+  deltaFor(type, deltaEvent, partial) {
+    const block = this.openBlock(type);
     this.out.push(evt('content_block_delta', { type: 'content_block_delta', index: block.index, delta: { type: deltaEvent, ...partial } }));
   }
 
@@ -380,7 +465,12 @@ export class AnthropicStream {
     const key = `tool_${tc.index ?? 0}`;
     let block = this.openBlocks.get(key);
     if (!block) {
-      block = { index: this.nextIndex++, type: 'tool_use', id: tc.id || `toolu_${this.requestId}_${tc.index ?? 0}`, name: tc.function?.name || '' };
+      block = {
+        index: this.nextIndex++, type: 'tool_use',
+        id: restoreToolId(tc.id || `toolu_${this.requestId}_${tc.index ?? 0}`, this.idMap),
+        name: mapToolName(tc.function?.name || '', this.nameMap),
+        sawArgs: false,
+      };
       this.openBlocks.set(key, block);
       this.out.push(evt('content_block_start', {
         type: 'content_block_start',
@@ -393,6 +483,7 @@ export class AnthropicStream {
       block.name += tc.function.name;
     }
     if (tc.function?.arguments) {
+      block.sawArgs = true;
       this.out.push(evt('content_block_delta', {
         type: 'content_block_delta',
         index: block.index,
@@ -403,6 +494,13 @@ export class AnthropicStream {
 
   closeAllBlocks() {
     for (const block of this.openBlocks.values()) {
+      // magpie：工具块关闭时若没有参数增量，补一条 {}，客户端才能解析出 input 对象。
+      if (block.type === 'tool_use' && !block.sawArgs) {
+        this.out.push(evt('content_block_delta', {
+          type: 'content_block_delta', index: block.index,
+          delta: { type: 'input_json_delta', partial_json: '{}' },
+        }));
+      }
       this.out.push(evt('content_block_stop', { type: 'content_block_stop', index: block.index }));
     }
     this.openBlocks.clear();
@@ -419,16 +517,8 @@ function evt(event, data) {
 // ---------------------------------------------------------------------------
 
 export function countTokensEstimate(body) {
-  let chars = 0;
-  const walk = (v) => {
-    if (typeof v === 'string') chars += v.length;
-    else if (Array.isArray(v)) v.forEach(walk);
-    else if (v && typeof v === 'object') Object.values(v).forEach(walk);
-  };
-  walk(body.system);
-  walk(body.messages);
-  walk(body.tools);
-  return { input_tokens: Math.ceil(chars / 4) };
+  // 与 message_start 的估算共用同一启发式；不伪装成 tokenizer 精确值。
+  return { input_tokens: estimateTokens(body) };
 }
 
 // SSE 帧序列化（Anthropic 事件流格式）
