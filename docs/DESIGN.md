@@ -27,7 +27,13 @@ src/
 ├── neutralize.mjs  outbound neutralizer: fingerprint rewrites + fallback shapes
 ├── thinking.mjs thinking-toggle policy: strip by default, budgeted pass-through on opt-in
 ├── proxy.mjs    upstream forwarding: AbortSignal timeout + two-way cancel
-├── server.mjs   http server + routing (/health, /v1/models, /v1/chat/completions)
+├── anthropic.mjs  Anthropic Messages ⇄ chat adapter (protocol transform)
+├── responses.mjs  OpenAI Responses ⇄ chat adapter + in-memory response store
+├── normalize.mjs  pure tool-schema / message-shape normalization
+├── reasoning.mjs  signature capture/replay, reasoning coalescing, refusal filter
+├── usage.mjs    per-boot token/request counters exposed at /usage
+├── quota.mjs    CNB charge API client for the /quota route + CLI
+├── server.mjs   http server + routing (chat / responses / messages / quota)
 └── log.mjs      structured single-line JSON logs, correlated by reqId
 ```
 
@@ -38,11 +44,12 @@ web streams cover everything; tests use `node:test`.
 ## 3. Request lifecycle
 
 ```
-client ──POST /v1/chat/completions──▶ server.mjs
+client ──POST /v1/chat/completions | /v1/responses | /v1/messages──▶ server.mjs
   ① OPTIONS → 204 (CORS: Authorization/Content-Type only)
   ② auth: Bearer PROXY_KEY (required env, no default) → fail count → over cap = 429
   ③ read body: 4 MiB cap (over = 413), invalid JSON = 400
-  ④ proxy.mjs: neutralize outbound → thinking policy → fetch upstream (forced stream:true)
+  ③a protocol adapters: responses.mjs / anthropic.mjs translate inbound items to chat payload
+  ④ proxy.mjs: normalize outbound → neutralize → thinking policy → signature replay → fetch upstream (forced stream:true)
       · prepareOutbound(): fingerprint rewrites, developer→system, system hoist
       · thinking policy: strip toggles by default; with ALLOW_THINKING=1 keep
         them and raise max_tokens to a safe floor (see Thinking toggles)
@@ -144,6 +151,63 @@ upstream has no way to consume them.
 Both stacks log a hint when a response is reasoning-only with
 `finish_reason=length` (the symptom that triggered the issue).
 
+### OpenAI Responses protocol
+
+`responses.mjs` is an inbound-only adapter: it translates Responses `input`
+items (`message`, `function_call`, `function_call_output`, `reasoning`,
+`item_reference`), `instructions`, function tools and `reasoning.effort` into
+the same chat payload every other route uses, then translates the chat chunks
+or aggregate back into a Responses object / SSE event stream. It therefore
+inherits neutralization, the 11128 ladder, timeouts, model sniffing and usage
+accounting for free; it does not call any upstream Responses endpoint.
+
+`previous_response_id` / `store` are served by a process-local LRU with TTL and
+per-response item caps (`PROXY_RESPONSES_MAX` / `_TTL_MS` / `_MAX_ITEMS`). The
+stored input and output items are replayed as chat messages before the current
+input. Nothing is persisted to disk: a workspace recycle legitimately forgets
+old responses, and an unknown or expired id is a clean 400 rather than a silent
+context truncation. `store:false` returns an id but deliberately stores
+nothing, so that id cannot be replayed later.
+
+The stream state machine emits the usual `response.created` / `in_progress` /
+`output_item.added` / `content_part.added` / `output_text.delta` / `done` /
+`function_call_arguments.delta` / `done` / `output_item.done` / `completed`
+events. Reasoning deltas are coalesced by size/time/block end to avoid
+thousands of tiny events; `finish_reason=length|content_filter` maps to
+`status:"incomplete"` with `incomplete_details.reason`.
+
+### Shared compatibility hardening
+
+`normalize.mjs` and `reasoning.mjs` hold the generic behavior ported from the
+WorkBuddy provider plugin, with no WorkBuddy login and no new upstream:
+
+- tool schemas: root unions without `type` become objects with merged fields,
+  tuple `items` become `anyOf`, untyped enums infer a type, empty enums are
+  dropped, `\0` patterns become `\u0000`, boolean schemas and invalid
+  `type`/`required` values are normalized away; tool-name rewriting is opt-in
+  (`PROXY_RENAME_TOOL_NAMES=1`) because it requires response-side remapping.
+- `max_completion_tokens` folds into `max_tokens`, object `tool_choice` folds to
+  the single-function shape, and an assistant turn that carries only
+  `tool_calls` gets a one-space content so strict upstreams accept it.
+- upstream `delta.extra_fields` (reasoning signature / text / `_meta`) are
+  merged one level deep and cached by conversation, model and tool-call id (or
+  text fingerprint). The next turn attaches them back to the matching
+  assistant message; a 11159 rejection drops the cached signature and retries
+  once without it.
+- a `content_filter` finish only strips a standalone fixed refusal line, so a
+  partially answered reply is never rewritten. Raw passthrough streams cannot
+  retroactively edit bytes already written; protocol adapters can.
+- reasoning deltas are buffered until 8 KiB / 300 ms / block end on both the
+  Responses and Anthropic streams. Blocks still open immediately, preserving
+  the Anthropic requirement that thinking precede text.
+
+### HTTP quota endpoint
+
+`GET /quota` reuses `quota.mjs` (`fetchQuota` + `normalize`) with `CNB_TOKEN`
+and the org parsed from `CNB_REPO_SLUG`. A short TTL cache plus in-flight
+deduping keeps charge-API polling bounded. Upstream errors are classified into
+400/429/502 envelopes; raw CNB bodies never reach the client.
+
 ## 4. Self-healing address (keepalive)
 
 Three pieces, no long-lived CNB token in the loop:
@@ -168,8 +232,10 @@ streaming passthrough, non-stream aggregation (content + incremental tool_calls 
 usage + finish_reason), client-abort cancellation, upstream 500 passthrough,
 connect timeout → 504, stream stall → idle watchdog, 11128 fingerprint rewrites
 and the fallback ladder (fold / obfuscate / no retry for non-11128 400s),
-routing (`/health`, `/v1/models`, 404). `test/neutralize.test.mjs` covers the
-neutralizer as pure functions. Run with `node --test`.
+11159 signature retry, routing (`/health`, `/v1/models`, 404).
+`test/neutralize.test.mjs` and `test/normalize.test.mjs` / `test/reasoning.test.mjs`
+cover the pure helpers; `test/responses.test.mjs` and `test/quota-route.test.mjs`
+exercise the new routes end-to-end against local mocks. Run with `node --test`.
 
 ## 6. Non-goals
 

@@ -54,6 +54,22 @@ export const config = {
   // 客户端自己给的更大预算不会被压低。
   thinkingMinTokens: positiveInt(process.env.CNB2API_THINKING_MIN_TOKENS, 32_768),
   thinkingMaxTokens: positiveInt(process.env.CNB2API_THINKING_MAX_TOKENS, 64_000),
+  // OpenAI Responses：进程内会话存储（CNB 上游无状态，工作区重启即清空）。
+  // TTL / 条数 / 单条历史上限三道闸，防止长驻工作区无界增长。
+  responsesTtlMs: positiveInt(process.env.PROXY_RESPONSES_TTL_MS, 1_800_000),
+  responsesMax: positiveInt(process.env.PROXY_RESPONSES_MAX, 512),
+  responsesMaxItems: positiveInt(process.env.PROXY_RESPONSES_MAX_ITEMS, 256),
+  // 通用兼容增强：工具 schema 规范化与签名回填默认开；改名高风险，默认关。
+  normalizeTools: process.env.PROXY_NORMALIZE_TOOLS !== '0',
+  renameToolNames: process.env.PROXY_RENAME_TOOL_NAMES === '1',
+  reasoningMerge: process.env.PROXY_REASONING_MERGE !== '0',
+  signatureReplay: process.env.PROXY_SIGNATURE_REPLAY !== '0',
+  signatureMaxEntries: positiveInt(process.env.PROXY_SIGNATURE_MAX, 2048),
+  signatureTtlMs: positiveInt(process.env.PROXY_SIGNATURE_TTL_MS, 1_800_000),
+  // /quota 短缓存：既降 CNB charge API 压力，也避免并发请求把额度读爆。
+  quotaCacheMs: positiveInt(process.env.PROXY_QUOTA_CACHE_MS, 30_000),
+  // charge API 基址：生产固定为 CNB，测试可指向本地 mock。
+  quotaBase: process.env.PROXY_QUOTA_BASE || 'https://api.cnb.cool',
   upstreamUrl: '',
 };
 
@@ -78,9 +94,18 @@ if (!config.upstreamUrl) {
 }
 // 数字环境变量塞非法值时 Number() 得 NaN，setTimeout(fn, NaN) 按 0ms 立即触发 →
 // 每条上游流瞬间 abort，全线不可用。fail-fast 在启动时拦下，而不是带病运行。
-for (const [key, env] of [['upstreamTimeoutMs', 'PROXY_UPSTREAM_TIMEOUT_MS'], ['idleTimeoutMs', 'PROXY_IDLE_TIMEOUT_MS']]) {
+for (const [key, env] of [
+  ['upstreamTimeoutMs', 'PROXY_UPSTREAM_TIMEOUT_MS'],
+  ['idleTimeoutMs', 'PROXY_IDLE_TIMEOUT_MS'],
+  ['responsesTtlMs', 'PROXY_RESPONSES_TTL_MS'],
+  ['responsesMax', 'PROXY_RESPONSES_MAX'],
+  ['responsesMaxItems', 'PROXY_RESPONSES_MAX_ITEMS'],
+  ['signatureMaxEntries', 'PROXY_SIGNATURE_MAX'],
+  ['signatureTtlMs', 'PROXY_SIGNATURE_TTL_MS'],
+  ['quotaCacheMs', 'PROXY_QUOTA_CACHE_MS'],
+]) {
   if (!Number.isFinite(config[key]) || config[key] <= 0) {
-    console.error(`[config] ${env} must be a positive number (ms), got "${process.env[env]}". Refusing to start.`);
+    console.error(`[config] ${env} must be a positive number, got "${process.env[env]}". Refusing to start.`);
     process.exit(1);
   }
 }

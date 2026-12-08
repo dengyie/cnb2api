@@ -7,6 +7,8 @@ import { log, newReqId } from './log.mjs';
 import { snapshot as usageSnapshot } from './usage.mjs';
 import { list as listModels } from './models.mjs';
 import { fromAnthropicRequest, toAnthropicResponse, AnthropicStream, countTokensEstimate, frame, ProtocolError } from './anthropic.mjs';
+import { createResponsesAdapter, ResponsesProtocolError } from './responses.mjs';
+import { fetchQuota } from './quota.mjs';
 
 function send(res, status, body, extraHeaders = {}) {
   if (res.writableEnded || res.destroyed) return;
@@ -63,6 +65,23 @@ function anthropicError(status, body) {
   return { type: 'error', error: { type, message } };
 }
 
+// Responses 协议错误体：协议校验错误回本地消息；上游错误只回安全分类，
+// 原始 body（可能含内部路由/凭据片段）只进日志。
+function responsesProtocolError(message) {
+  return { error: { message: String(message).slice(0, 300), type: 'invalid_request_error', param: null, code: null } };
+}
+
+function responsesUpstreamError(status) {
+  const type = status === 401 || status === 403 ? 'authentication_error'
+    : status === 429 ? 'rate_limit_error'
+    : status >= 500 ? 'server_error'
+    : 'invalid_request_error';
+  const message = status === 429 ? 'upstream rate limited'
+    : status >= 500 ? 'upstream error'
+    : `upstream rejected request (HTTP ${status})`;
+  return { error: { message, type, param: null, code: null } };
+}
+
 // 读请求体并校验 JSON；失败时已写响应并返回 null。envelope=true 时错误包 Anthropic 形态
 async function readJsonBody(req, res, reqId, { envelope = false } = {}) {
   let raw;
@@ -101,6 +120,73 @@ async function handleChatCompletions(req, res, reqId) {
   return send(res, out.status, out.body);
 }
 
+async function handleResponses(req, res, reqId) {
+  const auth = checkAuth(req);
+  if (!auth.ok) return sendAuthFailure(res, auth, reqId, req.url);
+
+  const parsed = await readJsonBody(req, res, reqId);
+  if (parsed === null) return;
+
+  let adapter;
+  try {
+    adapter = createResponsesAdapter(parsed);
+  } catch (e) {
+    if (e instanceof ResponsesProtocolError) return send(res, e.status, responsesProtocolError(e.message));
+    throw e;
+  }
+
+  const out = await forward({
+    reqId, payload: adapter.payload, wantStream: adapter.wantStream, res, transform: adapter.transform,
+  });
+  if (out.handled) {
+    adapter.finish(); // 流式：forward 已等流结束，适配器此时能拿到完整 result
+    return;
+  }
+  if (out.status >= 400) return send(res, out.status, responsesUpstreamError(out.status));
+  const body = adapter.finish(out.body); // 非流式：forward 已调用 transform.response
+  return send(res, out.status, body);
+}
+
+// /quota 的短缓存 + 并发去重：CNB charge API 不该被每个监控轮询打穿。
+let quotaCache = null;
+async function cachedQuota(org, token) {
+  const now = Date.now();
+  if (quotaCache && quotaCache.org === org && quotaCache.token === token
+    && quotaCache.value && now - quotaCache.at < config.quotaCacheMs) return quotaCache.value;
+  if (quotaCache && quotaCache.org === org && quotaCache.token === token && quotaCache.pending) return quotaCache.pending;
+  const pending = fetchQuota({ org, token, base: config.quotaBase });
+  quotaCache = { org, token, at: now, pending };
+  try {
+    const value = await pending;
+    quotaCache = { org, token, at: Date.now(), value };
+    return value;
+  } catch (e) {
+    if (quotaCache && quotaCache.pending) quotaCache = null;
+    throw e;
+  }
+}
+
+async function handleQuota(req, res, reqId) {
+  const auth = checkAuth(req);
+  if (!auth.ok) return sendAuthFailure(res, auth, reqId, req.url);
+  const org = (config.repo || '').split('/')[0];
+  if (!org) return send(res, 400, { error: { message: 'CNB_REPO_SLUG is not configured', type: 'invalid_request_error' } });
+  try {
+    return send(res, 200, await cachedQuota(org, config.upstreamToken));
+  } catch (e) {
+    // 原始错误体可能带 CNB 路由与请求细节：只进日志，回包给安全分类。
+    const message = String(e?.message || e);
+    log.error(reqId, 'quota fetch failed', { err: message.slice(0, 200) });
+    const code = Number(message.match(/HTTP (\d{3})/)?.[1] || 0);
+    const status = code === 400 || code === 429 ? code : 502;
+    const text = code === 400 ? 'invalid quota request'
+      : code === 429 ? 'upstream quota rate limited'
+      : code === 401 || code === 403 ? 'upstream quota authorization failed'
+      : 'failed to fetch quota from upstream';
+    return send(res, status, { error: { message: text, type: status === 429 ? 'rate_limit_error' : 'server_error' } });
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const reqId = newReqId();
   const started = Date.now();
@@ -125,6 +211,11 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, usageSnapshot());
     }
 
+    if (req.url.split('?')[0] === '/quota') {
+      await handleQuota(req, res, reqId);
+      return;
+    }
+
     if (req.url === '/v1/models' || req.url === '/models') {
       // 模型列表需要鉴权（key 不对同样计失败）；health 保持免鉴权供探测
       const auth = checkAuth(req);
@@ -137,6 +228,12 @@ const server = http.createServer(async (req, res) => {
       // 必须 await：裸 return 让外层 try/catch 捕不到 handler 内的异常
       //（async 函数异常变 unhandledRejection），finally 也会提前执行、ms 记成假数据
       await handleChatCompletions(req, res, reqId);
+      return;
+    }
+
+    // OpenAI Responses 协议（codex 等客户端）：入站 item 翻成 chat 消息后再走同一转发链
+    if (req.method === 'POST' && req.url.split('?')[0].endsWith('/responses')) {
+      await handleResponses(req, res, reqId);
       return;
     }
 
@@ -175,10 +272,10 @@ const server = http.createServer(async (req, res) => {
 
       const transform = {
         // 流式：OpenAI chunk → Anthropic 事件
-        stream: new AnthropicStream({ model: clientModel, requestId }),
+        stream: new AnthropicStream({ model: clientModel, requestId, mergeReasoning: config.reasoningMerge }),
         frame,
         // 非流式：OpenAI 聚合对象 → Messages
-        response: (body) => toAnthropicResponse(body, { model: clientModel, requestId }),
+        response: (body, ctx) => toAnthropicResponse(body, { model: clientModel, requestId, nameMap: ctx?.nameMap || {} }),
       };
 
       const out = await forward({ reqId, payload: openaiPayload, wantStream, res, transform });

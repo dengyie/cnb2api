@@ -67,6 +67,36 @@ test('请求转换：thinking 块丢弃、image 占位、stop_sequences/temperat
   assert.match(out.messages[1].content, /^\[image: data:image\/png;base64,<4 base64 chars>\]\n?what\?$/);
 });
 
+test('请求转换：带签名 thinking 块保留 reasoning 与 extra_fields，无签名仍丢弃', () => {
+  const out = fromAnthropicRequest({
+    max_tokens: 50,
+    messages: [
+      { role: 'assistant', content: [
+        { type: 'thinking', thinking: 'hmm', signature: 'sig-1' },
+        { type: 'thinking', thinking: 'unsigned' },
+        { type: 'text', text: 'ok' },
+      ] },
+      { role: 'user', content: 'hi' },
+    ],
+  });
+  assert.equal(out.messages[0].reasoning_content, 'hmm');
+  assert.equal(out.messages[0].extra_fields.reasoning_detail.content_signature, 'sig-1');
+});
+
+test('响应转换：extra_fields 的签名进入 thinking block', () => {
+  const body = {
+    choices: [{ index: 0, message: {
+      reasoning_content: 'think',
+      content: 'ok',
+      extra_fields: { reasoning_detail: { content_signature: 'sig-2', text: 'think' } },
+    }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 1, completion_tokens: 2 },
+  };
+  const j = toAnthropicResponse(body, { model: 'm', requestId: 'r' });
+  assert.equal(j.content[0].type, 'thinking');
+  assert.equal(j.content[0].signature, 'sig-2');
+});
+
 test('请求转换：被上游拦的短语出站前改写为等价表述', () => {
   const out = fromAnthropicRequest({
     max_tokens: 50,

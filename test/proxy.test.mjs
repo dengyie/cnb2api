@@ -62,6 +62,19 @@ const mockServer = http.createServer((req, res) => {
       res.writeHead(400, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: { message: 'bad parameter', code: 'invalid_request' } }));
       return;
+    } else if (parsed.model === 'mock-sign') {
+      // 签名型上游：历史 assistant 带了 extra_fields 就判 11159；去掉后正常回包
+      if ((parsed.messages || []).some((m) => m?.extra_fields)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 11159, msg: 'Invalid `signature` in `thinking` block' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write(`data: ${JSON.stringify({ id: 'cs1', model: 'mock-sign', choices: [{ delta: { reasoning_content: 'reason', extra_fields: { reasoning_detail: { content_signature: 'sig_x', text: 'reason' } } } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'signed answer' } }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 } })}\n\n`);
+      res.end();
+      return;
     }
 
     if (parsed.model === 'mock-500') {
@@ -670,4 +683,26 @@ test('CNB2API_ALLOW_THINKING=1 → 思考开关透传到上游（逃生口）', 
   } finally {
     optIn.kill('SIGTERM');
   }
+});
+
+test('签名回填被 11159 拒绝后自动去掉签名重试', async () => {
+  // 先让代理从回复里学到签名（extra_fields 由本轮流式 delta 聚合入库）
+  const first = await chat({ model: 'mock-sign', messages: [{ role: 'user', content: 'same question' }], stream: false });
+  assert.equal(first.status, 200);
+  await first.json();
+
+  upstreamState.calls = 0;
+  const second = await chat({
+    model: 'mock-sign',
+    messages: [
+      { role: 'user', content: 'same question' },
+      { role: 'assistant', content: 'signed answer' },
+      { role: 'user', content: 'follow up' },
+    ],
+    stream: false,
+  });
+  assert.equal(second.status, 200);
+  const j = await second.json();
+  assert.equal(j.choices[0].message.content, 'signed answer');
+  assert.equal(upstreamState.calls, 2, '11159 一次 → 去掉签名重发一次');
 });

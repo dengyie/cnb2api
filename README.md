@@ -8,8 +8,9 @@
 [![License](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-22+-339933.svg?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![OpenAI](https://img.shields.io/badge/Protocol-OpenAI-412991.svg?style=flat-square&logo=openai&logoColor=white)](https://platform.openai.com/)
+[![OpenAI Responses](https://img.shields.io/badge/Protocol-OpenAI%20Responses-412991.svg?style=flat-square)](https://platform.openai.com/docs/api-reference/responses)
 [![Anthropic](https://img.shields.io/badge/Protocol-Anthropic%20Claude-D97706.svg?style=flat-square&logo=anthropic&logoColor=white)](https://docs.anthropic.com/)
-[![Tests](https://img.shields.io/badge/tests-103%20passed-brightgreen.svg?style=flat-square)]()
+[![Tests](https://img.shields.io/badge/tests-136%20passed-brightgreen.svg?style=flat-square)]()
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · [Core Features](#core-features) · [Architecture](#system-architecture) · [Quick Start](#quick-start) · [Claude Code Integration](#claude-code-integration) · [Quota Dashboard](#terminal-quota-dashboard)
 
@@ -47,7 +48,9 @@ CNB provides verified organizations with 500 to 1,166 AI Credits and 1,600 compu
 
 | Module | Feature Highlight | Technical Implementation & Advantage |
 | :--- | :--- | :--- |
-| **Dual-Protocol Engine** | OpenAI + Anthropic Claude compatibility | Maps `/v1/chat/completions` and `/v1/messages` with bidirectional conversion, thinking block filtering, and usage tracking. |
+| **Three-Protocol Engine** | OpenAI Chat + OpenAI Responses + Anthropic Claude | Maps `/v1/chat/completions`, `/v1/responses` and `/v1/messages` onto the same CNB upstream, with streaming, tool calls, reasoning items and usage tracking. |
+| **Responses Sessions** | `previous_response_id` / `store` without an upstream session API | Process-local LRU + TTL replays stored input/output items as chat messages; `store:false` and unknown ids fail cleanly instead of silently truncating context. |
+| **Compatibility Hardening** | Tool schemas, reasoning signatures and refusal filtering | Normalizes unusual tool schemas / tool choices, replays signed reasoning blocks with a 11159 retry, coalesces reasoning deltas and drops standalone `content_filter` refusals. |
 | **Outbound Neutralizer** | 3-layer anti-blocking defense | Rewrites client billing headers/prompts, normalizes `developer` to `system`, and implements an automated fallback ladder on HTTP 400/11128 rejections. |
 | **Zero-Dependency Core** | Minimal attack surface & instant cold start | Built strictly with Node.js 22+ built-in primitives (`fetch`, `ReadableStream`, `crypto.timingSafeEqual`), requiring no `npm install`. |
 | **v5.2 HA Self-Healing** | Zero static credentials & auto-registration | Workspace boots with ephemeral `CNB_TOKEN`, POSTs its new subdomain to `/ops/register`, and auto-reloads Nginx upstream configurations in ~2m 13s. |
@@ -55,6 +58,7 @@ CNB provides verified organizations with 500 to 1,166 AI Credits and 1,600 compu
 | **Streaming Tool Calls** | Faithful incremental function calling | Reassembles streaming `input_json_delta` chunks and aggregates non-streaming `tool_calls` structures transparently. |
 | **Dynamic Model Discovery** | Autonomous upstream model tracking | Automatically sniffs the actual model identifier from completion responses (e.g. `deepseek-v4.1-flash`) and advertises it in `/v1/models`. |
 | **Terminal Quota Monitor** | Instant resource audit from CLI | Bundled `cnb2api-quota` CLI displays ANSI bar meters for AI credits, development core-hours, and CI compute quotas. |
+| **HTTP Quota Endpoint** | `GET /quota` for dashboards | Authenticated, short-cached normalized quota snapshot; upstream errors are classified and never leaked verbatim. |
 
 ---
 
@@ -101,6 +105,24 @@ curl https://<subdomain>-9001.cnb.run/v1/chat/completions \
     "stream": false
   }'
 ```
+
+Responses API (Codex-style clients) works on the same key and model:
+
+```bash
+curl https://<subdomain>-9001.cnb.run/v1/responses \
+  -H "Authorization: Bearer your-proxy-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "deepseek-v4.1-flash",
+    "input": "Hello!",
+    "stream": false,
+    "store": false
+  }'
+```
+
+Set `"stream": true` for SSE events (`response.created`, `response.output_text.delta`,
+`response.completed`, …). Omit `store:false` to keep the response id replayable via
+`previous_response_id` within the process-local TTL.
 
 ---
 
@@ -182,6 +204,16 @@ npm run quota
 | `CNB2API_ALLOW_THINKING` | `0` | Set to `1` to forward thinking toggles upstream; the proxy auto-raises `max_tokens` so reasoning cannot starve the answer. |
 | `CNB2API_THINKING_MIN_TOKENS` | `32768` | Floor for the automatic `max_tokens` raise when thinking is forwarded. |
 | `CNB2API_THINKING_MAX_TOKENS` | `64000` | Ceiling for the automatic raise; larger client-supplied budgets are kept. |
+| `PROXY_RESPONSES_TTL_MS` | `1800000` | Lifetime of stored `/v1/responses` conversation items (in-memory only). |
+| `PROXY_RESPONSES_MAX` | `512` | Maximum number of retained responses. |
+| `PROXY_RESPONSES_MAX_ITEMS` | `256` | Maximum input/output items replayed for one `previous_response_id`. |
+| `PROXY_NORMALIZE_TOOLS` | `1` | Normalize tool schemas, tool choices and tool-only assistant turns. Set to `0` to pass them through. |
+| `PROXY_RENAME_TOOL_NAMES` | `0` | Sanitize tool names to `[A-Za-z0-9_-]` and map calls back. Off by default. |
+| `PROXY_REASONING_MERGE` | `1` | Coalesce streaming reasoning deltas (8 KiB / 300 ms / block end). |
+| `PROXY_SIGNATURE_REPLAY` | `1` | Capture and replay `extra_fields` reasoning signatures; retries once without them on 11159. |
+| `PROXY_SIGNATURE_MAX` / `PROXY_SIGNATURE_TTL_MS` | `2048` / `1800000` | Bounds of the in-memory signature cache. |
+| `PROXY_QUOTA_CACHE_MS` | `30000` | Cache TTL for `GET /quota` (also dedupes concurrent reads). |
+| `PROXY_QUOTA_BASE` | `https://api.cnb.cool` | Charge API base URL; override only for private deployments/tests. |
 | `REGISTER_URL` | None (Optional) | Target relay endpoint (`/ops/register`) for dynamic registration. |
 | `REG_TOKEN` | None (Optional) | Shared secret token authorizing registration calls. |
 
@@ -200,6 +232,15 @@ Upstream gateways enforce client-fingerprint moderation on `system` and `assista
 
 **Why does the model not think / reasoning never appear?**  
 Thinking toggles (`reasoning_effort`, `thinking`, `enable_thinking`, …) are stripped by default. On the upstream thinking variant the reasoning phase is billed against `max_tokens`; with a small budget it consumes everything and the answer never starts (`finish_reason=length`, empty content). Set `CNB2API_ALLOW_THINKING=1` to forward the toggles — the proxy then raises `max_tokens` to `CNB2API_THINKING_MIN_TOKENS` (32k) and folds Anthropic `thinking.budget_tokens` into it, while a larger client budget is kept as-is. Requests without a toggle are unaffected.
+
+**Does `/v1/responses` keep conversation state across restarts?**  
+No. `previous_response_id` is served from a process-local LRU with TTL and item caps (`PROXY_RESPONSES_*`). A workspace recycle forgets it by design; no prompt text is written to disk. With `store:false`, the returned id cannot be replayed later.
+
+**What do tool-schema normalization and signature replay do?**  
+Unusual JSON Schema shapes (root unions, tuples, untyped enums, boolean schemas) are folded into forms the upstream accepts; tool-name rewriting is opt-in. Reasoning signatures (`delta.extra_fields`) learned from a reply are attached to the matching assistant turn on the next request, and a 11159 rejection triggers one retry without them. `PROXY_NORMALIZE_TOOLS=0` / `PROXY_SIGNATURE_REPLAY=0` disable either behavior.
+
+**Can monitoring read quota over HTTP?**  
+Yes. `GET /quota` (same `PROXY_KEY`) returns the normalized credits / core-hours snapshot with a short cache. It never forwards raw CNB error bodies.
 
 **Does this service violate CNB platform policies?**  
 No. CNB2API runs within your own authorized cloud workspace, calls documented platform completion APIs using platform-issued ephemeral tokens, and strictly consumes your own allocated organization quotas.

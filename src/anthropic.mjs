@@ -37,6 +37,8 @@ export class ProtocolError extends Error {
 // （幂等），保证 /v1/chat/completions 透传路径同样被覆盖。
 import { neutralize } from './neutralize.mjs';
 import { ensureThinkingBudget, effortForBudget, DEFAULT_THINKING_MIN_TOKENS, DEFAULT_THINKING_MAX_TOKENS } from './thinking.mjs';
+import { mergeExtraFields, ReasoningCoalescer } from './reasoning.mjs';
+import { mapToolName } from './normalize.mjs';
 
 export function fromAnthropicRequest(body, {
   allowThinking = false,
@@ -145,23 +147,37 @@ function convertMessage(m) {
   return convertUserBlocks(m.content, m.role);
 }
 
-// assistant：text 块拼 content；tool_use 块拼 tool_calls；thinking 块丢弃（上游不消费）
+// assistant：text 块拼 content；tool_use 块拼 tool_calls。
+// 带 signature 的 thinking 块要连签名一起回传（签名型上游据此认出自家推理块）；
+// 无签名块上游不消费，继续丢弃。
 function convertAssistantBlocks(blocks) {
   const text = [];
   const toolCalls = [];
+  const reasoning = [];
+  let extraFields = null;
   for (const b of blocks) {
     if (b?.type === 'text') text.push(b.text || '');
-    else if (b?.type === 'thinking') { /* 上游无对应概念，丢弃 */ }
-    else if (b?.type === 'tool_use') {
+    else if (b?.type === 'thinking') {
+      if (typeof b.signature === 'string' && b.signature) {
+        reasoning.push(b.thinking || '');
+        extraFields = mergeExtraFields(extraFields, {
+          reasoning_detail: { content_signature: b.signature, text: b.thinking || '' },
+        });
+      }
+    } else if (b?.type === 'tool_use') {
       toolCalls.push({
         id: b.id || `call_${toolCalls.length}`,
         type: 'function',
         // arguments 同样过改写：会话回放里模型生成的工具参数可能携带被拦短语
         function: { name: b.name || '', arguments: neutralize(safeJsonStringify(b.input)) },
       });
-    } else if (b?.type === 'redacted_thinking') { /* 丢弃 */ }
+    } else if (b?.type === 'redacted_thinking' && typeof b.data === 'string' && b.data) {
+      extraFields = mergeExtraFields(extraFields, { reasoning_detail: { content_signature: b.data, text: '' } });
+    }
   }
   const msg = { role: 'assistant', content: neutralize(text.join('')) };
+  if (reasoning.length) msg.reasoning_content = reasoning.join('');
+  if (extraFields) msg.extra_fields = extraFields;
   if (toolCalls.length) msg.tool_calls = toolCalls;
   return [msg];
 }
@@ -240,13 +256,18 @@ function convertToolChoice(tc) {
 // 响应侧：OpenAI 聚合对象 → Messages（非流式）
 // ---------------------------------------------------------------------------
 
-export function toAnthropicResponse(body, { model, requestId }) {
+export function toAnthropicResponse(body, { model, requestId, nameMap = {} }) {
   const choice = body?.choices?.[0] || {};
   const msg = choice.message || {};
   const usage = body.usage || {};
+  const signature = msg.extra_fields?.reasoning_detail?.content_signature;
 
   const content = [];
-  if (msg.reasoning_content) content.push({ type: 'thinking', thinking: msg.reasoning_content });
+  if (msg.reasoning_content) {
+    const block = { type: 'thinking', thinking: msg.reasoning_content };
+    if (signature) block.signature = signature;
+    content.push(block);
+  }
   if (typeof msg.content === 'string' ? msg.content.length : msg.content) {
     content.push({ type: 'text', text: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content) });
   }
@@ -254,7 +275,7 @@ export function toAnthropicResponse(body, { model, requestId }) {
     content.push({
       type: 'tool_use',
       id: tc.id || `toolu_${requestId}`,
-      name: tc.function?.name || '',
+      name: mapToolName(tc.function?.name || '', nameMap),
       input: safeJsonParse(tc.function?.arguments || '{}'),
     });
   }
@@ -286,7 +307,7 @@ export function toAnthropicResponse(body, { model, requestId }) {
 // ---------------------------------------------------------------------------
 
 export class AnthropicStream {
-  constructor({ model, requestId }) {
+  constructor({ model, requestId, mergeReasoning = true }) {
     this.model = model || 'claude-code';
     this.requestId = requestId;
     this.started = false;
@@ -298,12 +319,16 @@ export class AnthropicStream {
     this.stopReason = null;
     this.usage = null;
     this.out = []; // 待发送的 {event, data} 序列
+    this.coalescer = new ReasoningCoalescer({ enabled: mergeReasoning });
+    this.pendingSignature = null;
+    this.nameMap = {};
   }
 
   // 喂一个上游 OpenAI chunk（已 JSON.parse），返回待写事件数组
-  feed(chunk) {
+  feed(chunk, ctx = {}) {
     if (this.finished) return [];
     this.out.length = 0;
+    if (Object.keys(ctx.nameMap || {}).length) this.nameMap = ctx.nameMap;
     if (!this.started) {
       this.started = true;
       this.out.push(evt('message_start', {
@@ -327,7 +352,23 @@ export class AnthropicStream {
     if (!choice) return this.out; // usage-only 末 chunk 也要保证调用方可安全展开
     const d = choice.delta || {};
 
-    if (d.reasoning_content) this.deltaFor('thinking', 'thinking_delta', { thinking: d.reasoning_content });
+    const signature = d.extra_fields?.reasoning_detail?.content_signature;
+    if (typeof signature === 'string' && signature && signature !== this.pendingSignature) {
+      this.pendingSignature = signature;
+      const thinking = this.openBlocks.get('thinking');
+      if (thinking) {
+        this.out.push(evt('content_block_delta', {
+          type: 'content_block_delta', index: thinking.index, delta: { type: 'signature_delta', signature },
+        }));
+      }
+    }
+    if (d.reasoning_content) {
+      // 块本身立刻开，只合并 delta：thinking 块必须早于后续 text 块（Anthropic 规范）
+      this.openBlock('thinking');
+      for (const piece of this.coalescer.push(d.reasoning_content)) {
+        this.deltaFor('thinking', 'thinking_delta', { thinking: piece });
+      }
+    }
     if (d.content) this.deltaFor('text', 'text_delta', { text: d.content });
     for (const tc of d.tool_calls || []) {
       this.toolDelta(tc);
@@ -337,8 +378,9 @@ export class AnthropicStream {
   }
 
   // 上游流正常结束：关闭所有块，补 message_delta + message_stop
-  end() {
+  end(ctx = {}) {
     if (this.finished) return [];
+    if (Object.keys(ctx.nameMap || {}).length) this.nameMap = ctx.nameMap;
     let head = [];
     if (!this.started) {
       // 上游 200 但零 data 事件：先补 message_start+ping 头部，再走统一收尾，
@@ -348,6 +390,9 @@ export class AnthropicStream {
     }
     this.finished = true;
     this.out.length = 0;
+    for (const piece of this.coalescer.flush()) {
+      this.deltaFor('thinking', 'thinking_delta', { thinking: piece });
+    }
     this.closeAllBlocks();
     this.out.push(evt('message_delta', {
       type: 'message_delta',
@@ -364,15 +409,19 @@ export class AnthropicStream {
     return this.end();
   }
 
-  deltaFor(type, deltaEvent, partial) {
-    const key = type;
-    let block = this.openBlocks.get(key);
+  openBlock(type) {
+    let block = this.openBlocks.get(type);
     if (!block) {
       block = { index: this.nextIndex++, type };
-      this.openBlocks.set(key, block);
-      const snapshot = type === 'text' ? { type: 'text', text: '' } : { type: 'thinking', thinking: '', signature: null };
+      this.openBlocks.set(type, block);
+      const snapshot = type === 'text' ? { type: 'text', text: '' } : { type: 'thinking', thinking: '', ...(this.pendingSignature ? { signature: this.pendingSignature } : {}) };
       this.out.push(evt('content_block_start', { type: 'content_block_start', index: block.index, content_block: snapshot }));
     }
+    return block;
+  }
+
+  deltaFor(type, deltaEvent, partial) {
+    const block = this.openBlock(type);
     this.out.push(evt('content_block_delta', { type: 'content_block_delta', index: block.index, delta: { type: deltaEvent, ...partial } }));
   }
 
@@ -380,7 +429,7 @@ export class AnthropicStream {
     const key = `tool_${tc.index ?? 0}`;
     let block = this.openBlocks.get(key);
     if (!block) {
-      block = { index: this.nextIndex++, type: 'tool_use', id: tc.id || `toolu_${this.requestId}_${tc.index ?? 0}`, name: tc.function?.name || '' };
+      block = { index: this.nextIndex++, type: 'tool_use', id: tc.id || `toolu_${this.requestId}_${tc.index ?? 0}`, name: mapToolName(tc.function?.name || '', this.nameMap) };
       this.openBlocks.set(key, block);
       this.out.push(evt('content_block_start', {
         type: 'content_block_start',

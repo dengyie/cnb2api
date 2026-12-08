@@ -8,8 +8,9 @@
 [![License](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-22+-339933.svg?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![OpenAI](https://img.shields.io/badge/Protocol-OpenAI-412991.svg?style=flat-square&logo=openai&logoColor=white)](https://platform.openai.com/)
+[![OpenAI Responses](https://img.shields.io/badge/Protocol-OpenAI%20Responses-412991.svg?style=flat-square)](https://platform.openai.com/docs/api-reference/responses)
 [![Anthropic](https://img.shields.io/badge/Protocol-Anthropic%20Claude-D97706.svg?style=flat-square&logo=anthropic&logoColor=white)](https://docs.anthropic.com/)
-[![Tests](https://img.shields.io/badge/tests-103%20passed-brightgreen.svg?style=flat-square)]()
+[![Tests](https://img.shields.io/badge/tests-136%20passed-brightgreen.svg?style=flat-square)]()
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · [核心特性](#核心特性) · [系统架构](#系统架构与自愈全景) · [快速上手](#快速上手) · [Claude Code 直连](#claude-code-直连集成) · [终端看板](#终端额度看板)
 
@@ -47,7 +48,9 @@ CNB 官方每月向每个认证组织免费赠送 500 至 1,166 点 AI Credits �
 
 | 模块 | 特性亮点 | 技术实现与工程优势 |
 | :--- | :--- | :--- |
-| **双协议栈引擎** | OpenAI + Anthropic Claude 深度兼容 | 全面映射 `/v1/chat/completions` 与 `/v1/messages`，支持双向流式转换、思考块透传与使用量对账。 |
+| **三协议栈引擎** | OpenAI Chat + OpenAI Responses + Anthropic Claude | 将 `/v1/chat/completions`、`/v1/responses`、`/v1/messages` 统一映射到同一 CNB 上游，支持流式、工具调用、推理 item 与使用量对账。 |
+| **Responses 会话延续** | 无上游会话接口也支持 `previous_response_id` / `store` | 进程内 LRU + TTL 把已存 input/output item 回放为 chat 消息；`store:false` 与未知 id 明确报错，绝不静默截断上下文。 |
+| **兼容性增强** | 工具 schema、推理签名与拒答过滤 | 规范化 atypical 工具 schema / tool_choice、回放带签名的推理块并在 11159 时免签名重试、合并流式推理分片、剔除独立拒答行。 |
 | **出站中性化防线** | 三层反拦截误报规避机制 | 智能改写客户端计费头与特征短语，将 `developer` 规范化为 `system`，并在遭遇 400/11128 时自动执行阶梯重试。 |
 | **极简零依赖内核** | 最小化受攻击面与秒级启动 | 严格基于 Node.js 22+ 原生模块构建（`fetch`、`ReadableStream`、`crypto.timingSafeEqual`），免去 `npm install`。 |
 | **v5.2 自愈架构** | 动态域名自动跟随与零凭据保留 | 工作区启动时读取临时 `CNB_TOKEN`，将新子域名上报至 `/ops/register`，Nginx 自动热加载 upstream（约 2 分 13 秒恢复）。 |
@@ -55,6 +58,7 @@ CNB 官方每月向每个认证组织免费赠送 500 至 1,166 点 AI Credits �
 | **原生工具调用** | 忠实还原流式函数调用协议 | 毫秒级重组流式 `input_json_delta` 分片，非流式模式下精准聚合输出标准 `tool_calls`。 |
 | **动态模型自发现** | 自适应追踪上游网关模型代号 | 从上游补全响应中实时嗅探并持久化真实模型标识（如 `deepseek-v4.1-flash`），动态注册至 `/v1/models`。 |
 | **终端额度看板** | 命令行即时审计多维资源消耗 | 随包附带 `cnb2api-quota` CLI，以彩色 ANSI 进度条直观呈现 AI Credits、开发核时与 CI 算力配额。 |
+| **HTTP 额度端点** | `GET /quota` 对接监控面板 | 带鉴权、短缓存的规范化额度快照；上游错误只回安全分类，绝不透传原始报文。 |
 
 ---
 
@@ -101,6 +105,24 @@ curl https://<子域名>-9001.cnb.run/v1/chat/completions \
     "stream": false
   }'
 ```
+
+Responses 协议（Codex 等客户端）共用同一密钥与模型：
+
+```bash
+curl https://<子域名>-9001.cnb.run/v1/responses \
+  -H "Authorization: Bearer your-proxy-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "deepseek-v4.1-flash",
+    "input": "你好",
+    "stream": false,
+    "store": false
+  }'
+```
+
+设置 `"stream": true` 即可收到 SSE 事件（`response.created`、`response.output_text.delta`、
+`response.completed` 等）。去掉 `store:false` 后，返回的 id 可在进程内 TTL 有效期内通过
+`previous_response_id` 继续会话。
 
 ---
 
@@ -182,6 +204,16 @@ npm run quota
 | `CNB2API_ALLOW_THINKING` | `0` | 设为 `1` 时将思考开关透传至上游变体，并自动抬升 `max_tokens` 防止推理吃光正文预算。 |
 | `CNB2API_THINKING_MIN_TOKENS` | `32768` | 透传思考时自动抬升 `max_tokens` 的下限。 |
 | `CNB2API_THINKING_MAX_TOKENS` | `64000` | 自动抬升的上限；客户端自己给得更大的预算不会被压低。 |
+| `PROXY_RESPONSES_TTL_MS` | `1800000` | `/v1/responses` 会话条目的内存存活时间。 |
+| `PROXY_RESPONSES_MAX` | `512` | 最多保留的 response 数量。 |
+| `PROXY_RESPONSES_MAX_ITEMS` | `256` | 单次 `previous_response_id` 回放的 input/output item 上限。 |
+| `PROXY_NORMALIZE_TOOLS` | `1` | 规范化工具 schema、tool_choice 与仅含工具调用的 assistant 轮次；设 `0` 原样透传。 |
+| `PROXY_RENAME_TOOL_NAMES` | `0` | 将工具名净化为 `[A-Za-z0-9_-]` 并在回包映射回原名；默认关闭。 |
+| `PROXY_REASONING_MERGE` | `1` | 合并流式推理分片（8 KiB / 300 ms / 块结束）。 |
+| `PROXY_SIGNATURE_REPLAY` | `1` | 采集并回放 `extra_fields` 推理签名；11159 时免签名重试一次。 |
+| `PROXY_SIGNATURE_MAX` / `PROXY_SIGNATURE_TTL_MS` | `2048` / `1800000` | 内存签名缓存的条数与有效期上限。 |
+| `PROXY_QUOTA_CACHE_MS` | `30000` | `GET /quota` 缓存时间（同时合并并发查询）。 |
+| `PROXY_QUOTA_BASE` | `https://api.cnb.cool` | 计费 API 基址；仅私有部署/测试时覆盖。 |
 | `REGISTER_URL` | 无（可选） | 动态域名自注册中继端点地址（`/ops/register`）。 |
 | `REG_TOKEN` | 无（可选） | 动态域名自注册通信鉴权凭据。 |
 
@@ -200,6 +232,15 @@ npm run quota
 
 **为什么模型不思考 / 看不到推理内容？**  
 思考开关（`reasoning_effort`、`thinking`、`enable_thinking` 等）默认会被剥除：上游 thinking 变体把推理阶段也计入 `max_tokens`，预算小时推理吃光配额、正文一个字都出不来（`finish_reason=length`、content 为空）。设置 `CNB2API_ALLOW_THINKING=1` 即可放行，代理会同时把 `max_tokens` 抬到 `CNB2API_THINKING_MIN_TOKENS`（默认 32k），并把 Anthropic 的 `thinking.budget_tokens` 折进该预算；客户端自己给得更大的预算原样保留。不带思考开关的请求不受影响。
+
+**`/v1/responses` 的会话能跨重启保留吗？**  
+不能。`previous_response_id` 由进程内 LRU + TTL + 条目上限维护（`PROXY_RESPONSES_*`），工作区回收即自然清空；提示词文本不会落盘。`store:false` 返回的 id 之后无法回放。
+
+**工具 schema 规范化与推理签名回放做了什么？**  
+把上游不认的 JSON Schema 形状（根 union、tuple、无类型 enum、布尔 schema 等）收敛为可接受形式；工具名改写默认关闭。回复里的推理签名（`delta.extra_fields`）会挂到下一轮匹配的 assistant 消息上，遇到 11159 则去掉签名重试一次。分别可用 `PROXY_NORMALIZE_TOOLS=0` / `PROXY_SIGNATURE_REPLAY=0` 关闭。
+
+**监控能否通过 HTTP 读取额度？**  
+可以。`GET /quota`（同一 `PROXY_KEY`）返回规范化后的 Credits / 核时快照，带短缓存；原始 CNB 错误体不会外泄。
 
 **使用本项目是否违反平台规范？**  
 完全合规。CNB2API 完全运行在用户自有合规工作区中，调用公开的平台端点，使用平台签发的流水线临时凭证，严格在组织已分配的合法配额内运行。

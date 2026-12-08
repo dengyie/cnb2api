@@ -6,6 +6,13 @@ import { record as recordUsage } from './usage.mjs';
 import { observe as observeModel } from './models.mjs';
 import { prepareOutbound, foldSystemIntoUser, obfuscateNonUser } from './neutralize.mjs';
 import { applyThinkingPolicy } from './thinking.mjs';
+import { normalizeOutbound } from './normalize.mjs';
+import {
+  configureSignatureStore, signatureStore, applySignaturesToMessages,
+  SignatureCollector, conversationKeyFor, isInvalidSignatureError, isRefusalText,
+} from './reasoning.mjs';
+
+configureSignatureStore({ maxEntries: config.signatureMaxEntries, ttlMs: config.signatureTtlMs });
 
 // 出站思考开关策略见 src/thinking.mjs：默认剥除（锁定非 thinking 变体）；
 // 工作区显式设 CNB2API_ALLOW_THINKING=1 时放行，并自动把 max_tokens 抬到
@@ -43,10 +50,30 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
   // 无法用关键词表穷举（同一段话拆开都不拦、合起来才拦），所以关键词改写之外
   // 再加两级兜底形态，按级重发同一份内容（见 neutralize.mjs 顶部说明）。
   // 被拦的请求不会产生任何生成结果，重发不重复计费；正常请求只走第一级。
-  const attempts = [{ strategy: 'primary', body: outbound }];
+  // 推理签名回填：上一轮回复的 extra_fields 附在对应 assistant 历史消息上，
+  // 让签名型上游能认出自家推理块；被上游判无效（11159）时再去掉签名重发一次。
+  const conversationKey = conversationKeyFor(payload);
+  const model = payload && typeof payload === 'object' ? payload.model : '';
+  const signed = config.signatureReplay
+    ? applySignaturesToMessages(outbound?.messages, signatureStore, { conversationKey, model })
+    : { messages: outbound?.messages, applied: 0, entries: [] };
+  if (signed.applied) log.info(reqId, 'reasoning signatures replayed', { count: signed.applied });
+  const normalizeOpts = { normalizeTools: config.normalizeTools, renameToolNames: config.renameToolNames };
+  const signedBody = signed.applied && outbound && typeof outbound === 'object'
+    ? { ...outbound, messages: signed.messages }
+    : outbound;
+  const normalized = normalizeOutbound(signedBody, normalizeOpts);
+  const nameMap = normalized.nameMap;
+
+  const attempts = [{ strategy: 'primary', body: normalized.payload }];
+  if (signed.applied) {
+    attempts.push({ strategy: 'retry-no-signature', body: normalizeOutbound(outbound, normalizeOpts).payload });
+  }
   if (config.blockRetry && outbound && typeof outbound === 'object' && !Array.isArray(outbound)) {
-    const folded = foldSystemIntoUser(outbound);
-    if (folded !== outbound) attempts.push({ strategy: 'fold-system', body: folded });
+    // 11159 后的阶梯重试必须从不带签名的版本派生，否则又把无效签名带上。
+    const foldBase = attempts[signed.applied ? 1 : 0].body;
+    const folded = foldSystemIntoUser(foldBase);
+    if (folded !== foldBase) attempts.push({ strategy: 'fold-system', body: folded });
     const obfuscated = obfuscateNonUser(folded);
     if (obfuscated !== folded) attempts.push({ strategy: 'obfuscate', body: obfuscated });
   }
@@ -87,6 +114,14 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
     if (res.destroyed || res.writableEnded) return { handled: true, status: null };
 
     const t = await up.text().catch(() => '');
+    if (isInvalidSignatureError(up.status, t)) {
+      for (const e of signed.entries) signatureStore.drop(e);
+      const retryIdx = attempts.findIndex((a) => a.strategy === 'retry-no-signature');
+      if (retryIdx > i) {
+        log.warn(reqId, 'invalid reasoning signature, retrying without it', { next: attempts[retryIdx].strategy });
+        continue;
+      }
+    }
     if (isBlocked11128(up.status, t) && i < attempts.length - 1) {
       log.warn(reqId, 'upstream blocked, retrying', { strategy, next: attempts[i + 1].strategy, status: up.status });
       continue;
@@ -98,6 +133,9 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
 
   // 兜底：循环内每个非 200 分支都已 return，这里只防御未来重构漏写分支。
   if (!up || !up.ok) return { handled: false, status: 502, body: { error: { message: 'upstream connect failed' } } };
+
+  // 本轮回复的签名元信息留到读完流后再入库，供下一轮回填。
+  const collector = config.signatureReplay ? new SignatureCollector() : null;
 
   if (wantStream) {
     res.writeHead(200, {
@@ -135,13 +173,20 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
       try { j = JSON.parse(data); } catch { return; /* 心跳/非 JSON 行忽略 */ }
       if (j.usage) usage = j.usage;
       if (j.model) observeModel(j.model); // 嗅探上游真实模型名（无 list 接口，只能从响应读）
-      const choice = j.choices?.[0];
+      if (collector) collector.feed(j);
+      // content_filter 的拒答行若单独成块，别再喂给协议适配器；原始字节已写出的透传路径无法回溯。
+      let forwarded = j;
+      const c0 = j.choices?.[0];
+      if (c0?.finish_reason === 'content_filter' && typeof c0.delta?.content === 'string' && isRefusalText(c0.delta.content)) {
+        forwarded = { ...j, choices: [{ ...c0, delta: { ...c0.delta, content: '' } }] };
+      }
+      const choice = forwarded.choices?.[0];
       if (choice) {
         if (choice.finish_reason) upstreamFinish = choice.finish_reason;
         if (choice.delta?.reasoning_content) sawReasoning = true;
         if (choice.delta?.content) sawContent = true;
       }
-      if (transform) writeEvents(transform.stream.feed(j));
+      if (transform) writeEvents(transform.stream.feed(forwarded, { nameMap }));
     };
     const parseLines = (lines) => {
       for (const line of lines) handleLine(line);
@@ -182,7 +227,11 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
       }
       // 收尾 flush：末尾 usage chunk 若不以换行结尾（上游直接 FIN），残余在 sseTail 里，此处补解析
       decodeAndParse(null);
-      if (transform) writeEvents(transform.stream.end());
+      if (transform) writeEvents(transform.stream.end({ nameMap }));
+      if (collector) {
+        const entry = collector.entry(conversationKey, model);
+        if (entry) signatureStore.save(entry);
+      }
       if (!res.destroyed) res.end();
       ok = true;
     } catch (e) {
@@ -191,7 +240,7 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
       ac.abort();
       // 中途断流归因：客户端先断（res 已死）→ 取消上游属正常止损；res 仍活 → 上游停滞/读失败（watchdog 或传输错误）
       if (res.destroyed || res.writableEnded) clientGone = true;
-      if (transform) writeEvents(transform.stream.abort());
+      if (transform) writeEvents(transform.stream.abort({ nameMap }));
       if (!res.destroyed) res.end();
       log.warn(reqId, 'stream aborted', { err: String(e).slice(0, 120) });
     } finally {
@@ -237,7 +286,12 @@ export async function forward({ reqId, payload, wantStream, res, transform }) {
   }
   recordUsage({ prompt: body.usage.prompt_tokens || 0, completion: body.usage.completion_tokens || 0 });
   log.info(reqId, 'chat done', { ms: Date.now() - started, out: body.usage.completion_tokens });
-  if (transform) return { handled: false, status: 200, body: transform.response(body) };
+  if (collector) {
+    collector.feed({ choices: [{ message: agg?.message }] });
+    const entry = collector.entry(conversationKey, model);
+    if (entry) signatureStore.save(entry);
+  }
+  if (transform) return { handled: false, status: 200, body: transform.response(body, { nameMap }) };
   return { handled: false, status: 200, body };
 }
 
