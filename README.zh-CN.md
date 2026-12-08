@@ -10,7 +10,7 @@
 [![OpenAI](https://img.shields.io/badge/Protocol-OpenAI-412991.svg?style=flat-square&logo=openai&logoColor=white)](https://platform.openai.com/)
 [![OpenAI Responses](https://img.shields.io/badge/Protocol-OpenAI%20Responses-412991.svg?style=flat-square)](https://platform.openai.com/docs/api-reference/responses)
 [![Anthropic](https://img.shields.io/badge/Protocol-Anthropic%20Claude-D97706.svg?style=flat-square&logo=anthropic&logoColor=white)](https://docs.anthropic.com/)
-[![Tests](https://img.shields.io/badge/tests-166%20passed-brightgreen.svg?style=flat-square)]()
+[![Tests](https://img.shields.io/badge/tests-169%20passed-brightgreen.svg?style=flat-square)]()
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · [核心特性](#核心特性) · [系统架构](#系统架构与自愈全景) · [快速上手](#快速上手) · [Claude Code 直连](#claude-code-直连集成) · [终端看板](#终端额度看板)
 
@@ -207,18 +207,18 @@ npm run quota
 | `PROXY_BLOCK_RETRY` | `1` | 11128 阶梯式自动重试：被拒后依次尝试折叠 System 提示词及文本打散。 |
 | `PROXY_ENSURE_SYSTEM` | `1` | 自动将 `developer` 角色规范化为 `system` 并将中途提示词前置。 |
 | `PROXY_SYNTHETIC_SYSTEM` | `0` | 当请求缺少 System 角色时补充中性占位 System（默认关闭）。 |
-| `CNB2API_ALLOW_THINKING` | `0` | 设为 `1` 时将思考开关透传至上游变体，并自动抬升 `max_tokens` 防止推理吃光正文预算。 |
+| `CNB2API_ALLOW_THINKING` | `1` | 默认放行思考开关（对齐 magpie）；设 `0` 则剥除。代理会兜底抬升 `max_tokens`，但 ≤1024 token 的小请求除外。 |
 | `CNB2API_THINKING_MIN_TOKENS` | `32768` | 透传思考时自动抬升 `max_tokens` 的下限。 |
 | `CNB2API_THINKING_MAX_TOKENS` | `64000` | 自动抬升的上限；客户端自己给得更大的预算不会被压低。 |
-| `PROXY_RESPONSES_TTL_MS` | `1800000` | `/v1/responses` 会话条目的内存存活时间。 |
+| `PROXY_RESPONSES_TTL_MS` | `21600000` | `/v1/responses` 会话条目的内存存活时间（6 小时）。 |
 | `PROXY_RESPONSES_MAX` | `512` | 最多保留的 response 数量。 |
 | `PROXY_RESPONSES_MAX_ITEMS` | `256` | 单次 `previous_response_id` 回放的 input/output item 上限。 |
 | `PROXY_NORMALIZE_TOOLS` | `1` | 规范化工具 schema、tool_choice 与仅含工具调用的 assistant 轮次；设 `0` 原样透传。 |
 | `PROXY_RENAME_TOOL_NAMES` | `0` | 将工具名净化为 `[A-Za-z0-9_-]` 并在回包映射回原名；默认关闭。 |
 | `PROXY_REASONING_MERGE` | `1` | 合并流式推理分片（8 KiB / 300 ms / 块结束）。 |
 | `PROXY_SIGNATURE_REPLAY` | `1` | 采集并回放 `extra_fields` 推理签名；11159 时免签名重试一次。 |
-| `PROXY_SIGNATURE_MAX` / `PROXY_SIGNATURE_TTL_MS` | `2048` / `1800000` | 内存签名缓存的条数与有效期上限。 |
-| `PROXY_QUOTA_CACHE_MS` | `30000` | `GET /quota` 缓存时间（同时合并并发查询）。 |
+| `PROXY_SIGNATURE_MAX` / `PROXY_SIGNATURE_TTL_MS` | `2048` / `21600000` | 内存签名缓存的条数与有效期上限（2048 轮 / 6 小时）。 |
+| `PROXY_QUOTA_CACHE_MS` | `180000` | `GET /quota` 缓存时间（3 分钟，对齐 magpie 用量刷新周期）。 |
 | `PROXY_QUOTA_BASE` | `https://api.cnb.cool` | 计费 API 基址；仅私有部署/测试时覆盖。 |
 | `PROXY_ANTHROPIC_MEDIA` | `1` | 将 Anthropic 图片/文档块真实转为 OpenAI content part；设 `0` 回到文本占位符。 |
 | `PROXY_RESPONSES_MEDIA` | `1` | 将 Responses `input_image` / `input_file` 真实转为 chat content part。 |
@@ -234,8 +234,9 @@ npm run quota
 | `PROXY_CONTEXT_ERROR_HINT` | `1` | 将 prompt-too-long 转为结构化 `context_length_exceeded` 并嗅探上限。 |
 | `PROXY_ERROR_DETAILS` | `1` | 在错误 envelope 中安全保留上游 `requestId`/`param`/`code`。 |
 | `PROXY_SHAPE_MEMORY` | `1` | 记住被明确拒绝的请求形状，后续请求自动剥离。 |
+| `PROXY_SHAPE_MEMORY_TTL_MS` / `_MAX` | `21600000` / `256` | 形状记忆的有界容量与有效期（6 小时 / 256 条）。 |
 | `PROXY_CREDIT_RATE` | `23000` | `/usage` Credit 粗估使用的 tokens/credit。 |
-| `PROXY_MODEL_1M_SUFFIX` | `0` | 为 ≥1M 上下文模型广告 `[1m]` 后缀（转发时去掉），供 Claude Code 识别。 |
+| `PROXY_MODEL_1M_SUFFIX` | `1` | 为 ≥1M 上下文模型同时广告原始 id 与 `[1m]` 别名（转发时去掉后缀）；设 `0` 只保留原始 id。 |
 | `REGISTER_URL` | 无（可选） | 动态域名自注册中继端点地址（`/ops/register`）。 |
 | `REG_TOKEN` | 无（可选） | 动态域名自注册通信鉴权凭据。 |
 
@@ -253,7 +254,7 @@ npm run quota
 上游网关对 `system` 与 `assistant` 提示词内容执行严格的客户端指纹模糊匹配。CNB2API 通过三层机制有效应对：首先对已知特征短语执行等价改写并对特定品牌词插入零宽空格；其次将新型 `developer` 角色平滑归一为 `system`；最后在遭遇 HTTP 400/11128 拦截时，触发自动重试阶梯将系统提示词折叠至用户首条消息。
 
 **为什么模型不思考 / 看不到推理内容？**  
-思考开关（`reasoning_effort`、`thinking`、`enable_thinking` 等）默认会被剥除：上游 thinking 变体把推理阶段也计入 `max_tokens`，预算小时推理吃光配额、正文一个字都出不来（`finish_reason=length`、content 为空）。设置 `CNB2API_ALLOW_THINKING=1` 即可放行，代理会同时把 `max_tokens` 抬到 `CNB2API_THINKING_MIN_TOKENS`（默认 32k），并把 Anthropic 的 `thinking.budget_tokens` 折进该预算；客户端自己给得更大的预算原样保留。不带思考开关的请求不受影响。
+思考开关（`reasoning_effort`、`thinking`、`enable_thinking` 等）默认放行，对齐 magpie/WorkBuddy 按模型默认 effort 发起思考的行为。代理会把 `max_tokens` 抬到 `CNB2API_THINKING_MIN_TOKENS`（默认 32k），并把 Anthropic 的 `thinking.budget_tokens` 折进该预算；客户端自己给得更大的预算原样保留。预算 ≤1024 token 的标题/分类请求会保护性地剥除思考开关，避免推理吃光正文。设置 `CNB2API_ALLOW_THINKING=0` 可回到旧的默认剥除行为。
 
 **`/v1/responses` 的会话能跨重启保留吗？**  
 不能。`previous_response_id` 由进程内 LRU + TTL + 条目上限维护（`PROXY_RESPONSES_*`），工作区回收即自然清空；提示词文本不会落盘。`store:false` 返回的 id 之后无法回放。

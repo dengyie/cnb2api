@@ -148,11 +148,13 @@ against `max_tokens`. With a small budget the reasoning consumes everything,
 `finish_reason` becomes `length`, and `content` is empty — the 2026-10-04
 production capture showed `{reasoning_only: 1024, empty: 2}`.
 
-`CNB2API_ALLOW_THINKING=1` forwards the toggles and makes the pass-through safe:
-`proxy.mjs` (via `thinking.mjs`) raises `max_tokens` / `max_completion_tokens`
-to `CNB2API_THINKING_MIN_TOKENS` (32k, 60k verified live) and caps the automatic
-raise at `CNB2API_THINKING_MAX_TOKENS` (64k); a larger client budget is never
-lowered. The Anthropic converter folds `budget_tokens` into `max_tokens`
+Toggles are forwarded by default (`CNB2API_ALLOW_THINKING=0` restores the old
+strip behavior) to match magpie/WorkBuddy's model-default effort. The
+pass-through is safe: `proxy.mjs` (via `thinking.mjs`) raises `max_tokens` /
+`max_completion_tokens` to `CNB2API_THINKING_MIN_TOKENS` (32k, 60k verified
+live) and caps the automatic raise at `CNB2API_THINKING_MAX_TOKENS` (64k); a
+larger client budget is never lowered. Requests with a budget of 1024 tokens or
+less are protected by stripping the toggles instead. The Anthropic converter folds `budget_tokens` into `max_tokens`
 (upstream has no equivalent field), so answer length survives reasoning.
 Because the upstream only routes on `reasoning_effort` — `thinking` /
 `enable_thinking` / `reasoning` alone are inert (verified live 2026-11-09) —
@@ -259,9 +261,10 @@ Model capabilities (`context_window`, `max_output_tokens`, `reasoning_efforts`)
 live in `models.mjs` as optional record fields. Meta comes from
 `PROXY_MODEL_META` / `PROXY_MODEL_META_FILE` first, then prompt-too-long sniffing,
 and the old string-only `models-state.json` still loads. `/v1/models` adds these
-as non-standard fields. With `PROXY_MODEL_1M_SUFFIX=1`, models of at least 1M
-tokens are advertised with `[1m]` (the magpie trick for Claude Code) and the
-suffix is stripped before forwarding upstream.
+as non-standard fields. `PROXY_MODEL_1M_SUFFIX=1` by default advertises both
+the plain id and a `[1m]` alias for models of at least 1M tokens (the magpie
+trick for Claude Code); the suffix is stripped before forwarding upstream, and
+`=0` keeps plain ids only.
 
 Upstream `prompt is too long: X > Y` / `maximum context length is Y` errors are
 converted into a structured `context_length_exceeded` error carrying the model,

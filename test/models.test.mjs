@@ -120,7 +120,7 @@ test('PROXY_MODELS_PROVIDER=workbuddy-ai 切换目录', () => {
 test('PROXY_MODELS_CATALOG=strict 只暴露嗅探到的模型', () => {
   const script = `import('${new URL('../src/models.mjs', import.meta.url).pathname}').then((m)=>process.stdout.write('RESULT' + JSON.stringify(m.listWithMeta().map(x=>x.id)) + '\\n'))`;
   const r = spawnSync(process.execPath, ['-e', script], {
-    env: { ...process.env, PROXY_MODELS_CATALOG: 'strict' }, encoding: 'utf8',
+    env: { ...process.env, PROXY_MODELS_CATALOG: 'strict', PROXY_MODEL_1M_SUFFIX: '0' }, encoding: 'utf8',
   });
   assert.equal(r.status, 0, r.stderr);
   const out = JSON.parse(r.stdout.split('\n').find((l) => l.startsWith('RESULT')).slice('RESULT'.length));

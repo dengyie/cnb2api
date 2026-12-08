@@ -84,11 +84,10 @@ export const config = {
   blockRetry: process.env.PROXY_BLOCK_RETRY !== '0',
   authFailWindowMs: 60_000,
   authFailMax: 10,
-  // 放行客户端的思考开关（reasoning_effort / reasoning / enable_thinking /
-  // thinking）到上游 thinking 变体，而不是在出站时剥除。默认关闭：剥除是安全
-  // 默认值，理由见 src/thinking.mjs。开启后代理会自动兜底输出预算——
-  // thinking 变体把推理阶段也计入 max_tokens，预算过小时正文永不产出。
-  allowThinking: process.env.CNB2API_ALLOW_THINKING === '1',
+  // 放行客户端的思考开关到上游 thinking 变体。magpie/WorkBuddy 会按模型默认
+  // effort 发起思考，网关默认放行以开箱即用；thinking.mjs 会兜底输出预算，
+  // 且 <=1024 token 的小请求会被保护性地剥除，避免推理吃光正文预算。
+  allowThinking: process.env.CNB2API_ALLOW_THINKING !== '0',
   // 放行思考时自动抬升 max_tokens 的下限/上限（tokens）。下限要能同时容下
   // 推理与正文（32k 是安全起点，60k 已真机验证）；上限只约束自动抬升，
   // 客户端自己给的更大预算不会被压低。
@@ -96,7 +95,7 @@ export const config = {
   thinkingMaxTokens: positiveInt(process.env.CNB2API_THINKING_MAX_TOKENS, 64_000),
   // OpenAI Responses：进程内会话存储（CNB 上游无状态，工作区重启即清空）。
   // TTL / 条数 / 单条历史上限三道闸，防止长驻工作区无界增长。
-  responsesTtlMs: positiveInt(process.env.PROXY_RESPONSES_TTL_MS, 1_800_000),
+  responsesTtlMs: positiveInt(process.env.PROXY_RESPONSES_TTL_MS, 21_600_000),
   responsesMax: positiveInt(process.env.PROXY_RESPONSES_MAX, 512),
   responsesMaxItems: positiveInt(process.env.PROXY_RESPONSES_MAX_ITEMS, 256),
   // 通用兼容增强：工具 schema 规范化与签名回填默认开；改名高风险，默认关。
@@ -105,7 +104,7 @@ export const config = {
   reasoningMerge: process.env.PROXY_REASONING_MERGE !== '0',
   signatureReplay: process.env.PROXY_SIGNATURE_REPLAY !== '0',
   signatureMaxEntries: positiveInt(process.env.PROXY_SIGNATURE_MAX, 2048),
-  signatureTtlMs: positiveInt(process.env.PROXY_SIGNATURE_TTL_MS, 1_800_000),
+  signatureTtlMs: positiveInt(process.env.PROXY_SIGNATURE_TTL_MS, 21_600_000),
   // 三协议转换保真：媒体真实转发、形状修复、工具 ID、reasoning 字段、空 delta。
   // 默认开启，逐项可用 env 关闭以兼容既有客户端。
   anthropicMedia: process.env.PROXY_ANTHROPIC_MEDIA !== '0',
@@ -118,7 +117,7 @@ export const config = {
   // 流式 ping 周期；0 表示只保留 message_start 时的一次 ping。
   anthropicPingMs: nonNegativeInt(process.env.PROXY_ANTHROPIC_PING_MS, 15_000),
   // /quota 短缓存：既降 CNB charge API 压力，也避免并发请求把额度读爆。
-  quotaCacheMs: positiveInt(process.env.PROXY_QUOTA_CACHE_MS, 30_000),
+  quotaCacheMs: positiveInt(process.env.PROXY_QUOTA_CACHE_MS, 180_000),
   // charge API 基址：生产固定为 CNB，测试可指向本地 mock。
   quotaBase: process.env.PROXY_QUOTA_BASE || 'https://api.cnb.cool',
   // 上下文占用与可观测性：估算只用于显示；Credit 速率仅作粗估。
@@ -126,13 +125,14 @@ export const config = {
   contextErrorHint: process.env.PROXY_CONTEXT_ERROR_HINT !== '0',
   errorDetails: process.env.PROXY_ERROR_DETAILS !== '0',
   shapeMemory: process.env.PROXY_SHAPE_MEMORY !== '0',
-  shapeMemoryTtlMs: positiveInt(process.env.PROXY_SHAPE_MEMORY_TTL_MS, 900_000),
+  shapeMemoryTtlMs: positiveInt(process.env.PROXY_SHAPE_MEMORY_TTL_MS, 21_600_000),
   shapeMemoryMax: positiveInt(process.env.PROXY_SHAPE_MEMORY_MAX, 256),
   creditRate: (() => {
     const n = Number(process.env.PROXY_CREDIT_RATE || 23_000);
     return Number.isFinite(n) && n > 0 ? n : 23_000;
   })(),
-  model1mSuffix: process.env.PROXY_MODEL_1M_SUFFIX === '1',
+  // magpie 用 [1m] 后缀让 Claude Code 正确识别 1M 窗口；默认开启并同时保留原始 id。
+  model1mSuffix: process.env.PROXY_MODEL_1M_SUFFIX !== '0',
   modelMeta: loadModelMeta(),
   upstreamUrl: '',
 };

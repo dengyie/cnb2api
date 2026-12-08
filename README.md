@@ -10,7 +10,7 @@
 [![OpenAI](https://img.shields.io/badge/Protocol-OpenAI-412991.svg?style=flat-square&logo=openai&logoColor=white)](https://platform.openai.com/)
 [![OpenAI Responses](https://img.shields.io/badge/Protocol-OpenAI%20Responses-412991.svg?style=flat-square)](https://platform.openai.com/docs/api-reference/responses)
 [![Anthropic](https://img.shields.io/badge/Protocol-Anthropic%20Claude-D97706.svg?style=flat-square&logo=anthropic&logoColor=white)](https://docs.anthropic.com/)
-[![Tests](https://img.shields.io/badge/tests-166%20passed-brightgreen.svg?style=flat-square)]()
+[![Tests](https://img.shields.io/badge/tests-169%20passed-brightgreen.svg?style=flat-square)]()
 
 [English](./README.md) · [简体中文](./README.zh-CN.md) · [Core Features](#core-features) · [Architecture](#system-architecture) · [Quick Start](#quick-start) · [Claude Code Integration](#claude-code-integration) · [Quota Dashboard](#terminal-quota-dashboard)
 
@@ -207,18 +207,18 @@ npm run quota
 | `PROXY_BLOCK_RETRY` | `1` | 11128 fallback ladder: folds system prompts and word-obfuscates on rejection. |
 | `PROXY_ENSURE_SYSTEM` | `1` | Normalizes `developer` role to `system`. |
 | `PROXY_SYNTHETIC_SYSTEM` | `0` | Prepends synthetic system prompt when absent. |
-| `CNB2API_ALLOW_THINKING` | `0` | Set to `1` to forward thinking toggles upstream; the proxy auto-raises `max_tokens` so reasoning cannot starve the answer. |
+| `CNB2API_ALLOW_THINKING` | `1` | Forward thinking toggles by default (magpie behavior). Set to `0` to strip them. The proxy raises `max_tokens` to a safe floor, except for ≤1024-token requests. |
 | `CNB2API_THINKING_MIN_TOKENS` | `32768` | Floor for the automatic `max_tokens` raise when thinking is forwarded. |
 | `CNB2API_THINKING_MAX_TOKENS` | `64000` | Ceiling for the automatic raise; larger client-supplied budgets are kept. |
-| `PROXY_RESPONSES_TTL_MS` | `1800000` | Lifetime of stored `/v1/responses` conversation items (in-memory only). |
+| `PROXY_RESPONSES_TTL_MS` | `21600000` | Lifetime (6h) of stored `/v1/responses` conversation items (in-memory only). |
 | `PROXY_RESPONSES_MAX` | `512` | Maximum number of retained responses. |
 | `PROXY_RESPONSES_MAX_ITEMS` | `256` | Maximum input/output items replayed for one `previous_response_id`. |
 | `PROXY_NORMALIZE_TOOLS` | `1` | Normalize tool schemas, tool choices and tool-only assistant turns. Set to `0` to pass them through. |
 | `PROXY_RENAME_TOOL_NAMES` | `0` | Sanitize tool names to `[A-Za-z0-9_-]` and map calls back. Off by default. |
 | `PROXY_REASONING_MERGE` | `1` | Coalesce streaming reasoning deltas (8 KiB / 300 ms / block end). |
 | `PROXY_SIGNATURE_REPLAY` | `1` | Capture and replay `extra_fields` reasoning signatures; retries once without them on 11159. |
-| `PROXY_SIGNATURE_MAX` / `PROXY_SIGNATURE_TTL_MS` | `2048` / `1800000` | Bounds of the in-memory signature cache. |
-| `PROXY_QUOTA_CACHE_MS` | `30000` | Cache TTL for `GET /quota` (also dedupes concurrent reads). |
+| `PROXY_SIGNATURE_MAX` / `PROXY_SIGNATURE_TTL_MS` | `2048` / `21600000` | Bounds of the in-memory signature cache (2048 turns / 6h). |
+| `PROXY_QUOTA_CACHE_MS` | `180000` | Cache TTL (3 min, magpie's usage refresh cadence) for `GET /quota`. |
 | `PROXY_QUOTA_BASE` | `https://api.cnb.cool` | Charge API base URL; override only for private deployments/tests. |
 | `PROXY_ANTHROPIC_MEDIA` | `1` | Forward Anthropic image/document blocks as real OpenAI content parts. Set to `0` for text placeholders. |
 | `PROXY_RESPONSES_MEDIA` | `1` | Forward Responses `input_image` / `input_file` as real chat content parts. |
@@ -234,8 +234,9 @@ npm run quota
 | `PROXY_CONTEXT_ERROR_HINT` | `1` | Turn prompt-too-long into structured `context_length_exceeded` errors and sniff the limit. |
 | `PROXY_ERROR_DETAILS` | `1` | Preserve safe upstream `requestId` / `param` / `code` in error envelopes. |
 | `PROXY_SHAPE_MEMORY` | `1` | Remember explicitly rejected request shapes per model and strip them on later requests. |
+| `PROXY_SHAPE_MEMORY_TTL_MS` / `_MAX` | `21600000` / `256` | Bounded process-local refusal-shape memory (6h / 256 entries). |
 | `PROXY_CREDIT_RATE` | `23000` | Tokens per credit used for the labeled `/usage` estimate. |
-| `PROXY_MODEL_1M_SUFFIX` | `0` | Advertise ≥1M-context models with `[1m]` for Claude Code; the suffix is stripped upstream. |
+| `PROXY_MODEL_1M_SUFFIX` | `1` | Advertise both plain ids and `[1m]` aliases for ≥1M-context models; the suffix is stripped upstream. Set `0` to keep plain ids only. |
 | `REGISTER_URL` | None (Optional) | Target relay endpoint (`/ops/register`) for dynamic registration. |
 | `REG_TOKEN` | None (Optional) | Shared secret token authorizing registration calls. |
 
@@ -253,7 +254,7 @@ Yes. In streaming mode, partial `input_json_delta` chunks are assembled into com
 Upstream gateways enforce client-fingerprint moderation on `system` and `assistant` texts. CNB2API mitigates this via a three-layer pipeline: ① rewriting signature phrases and adding zero-width spaces to identity tokens; ② normalizing `developer` roles to `system`; ③ executing an automated retry ladder folding system prompts into user messages on HTTP 400/11128.
 
 **Why does the model not think / reasoning never appear?**  
-Thinking toggles (`reasoning_effort`, `thinking`, `enable_thinking`, …) are stripped by default. On the upstream thinking variant the reasoning phase is billed against `max_tokens`; with a small budget it consumes everything and the answer never starts (`finish_reason=length`, empty content). Set `CNB2API_ALLOW_THINKING=1` to forward the toggles — the proxy then raises `max_tokens` to `CNB2API_THINKING_MIN_TOKENS` (32k) and folds Anthropic `thinking.budget_tokens` into it, while a larger client budget is kept as-is. Requests without a toggle are unaffected.
+Thinking toggles (`reasoning_effort`, `thinking`, `enable_thinking`, …) are forwarded by default, matching magpie/WorkBuddy's model-default effort behavior. The proxy raises `max_tokens` to `CNB2API_THINKING_MIN_TOKENS` (32k) and folds Anthropic `thinking.budget_tokens` into it; larger client budgets are kept. Requests with a budget of 1024 tokens or less are protected by stripping the toggles, so title/classification calls never spend the whole budget on reasoning. Set `CNB2API_ALLOW_THINKING=0` to restore the old strip-by-default behavior.
 
 **Does `/v1/responses` keep conversation state across restarts?**  
 No. `previous_response_id` is served from a process-local LRU with TTL and item caps (`PROXY_RESPONSES_*`). A workspace recycle forgets it by design; no prompt text is written to disk. With `store:false`, the returned id cannot be replayed later.

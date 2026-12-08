@@ -101,6 +101,17 @@ test('applyThinkingPolicy：未开 allowThinking 剥除，开启后放行并兜�
   assert.equal(applyThinkingPolicy(plain, { allowThinking: true }).max_tokens, 1024);
 });
 
+test('applyThinkingPolicy：默认放行思考但保护 <=1024 的小预算', () => {
+  const payload = { model: 'm', max_tokens: 2048, reasoning_effort: 'high' };
+  const allowed = applyThinkingPolicy(payload, { allowThinking: true });
+  assert.equal(allowed.reasoning_effort, 'high');
+  assert.equal(allowed.max_tokens, DEFAULT_THINKING_MIN_TOKENS);
+
+  const small = applyThinkingPolicy({ model: 'm', max_tokens: 64, reasoning_effort: 'high' }, { allowThinking: true });
+  assert.equal(small.reasoning_effort, undefined, 'small budget must strip thinking');
+  assert.equal(small.max_tokens, 64, 'small budget must not be raised');
+});
+
 test('ensureThinkingEffort：只有 thinking/enable_thinking 时补 reasoning_effort（上游只认它）', () => {
   // 2026-11-09 线上实测：三种命名单独发都不切 thinking 变体，必须带 reasoning_effort
   const t = ensureThinkingEffort({ thinking: { type: 'enabled' } });

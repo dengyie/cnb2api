@@ -14,7 +14,7 @@
 import fs from 'node:fs';
 import { config } from './config.mjs';
 import { log } from './log.mjs';
-import { normalizeModelMeta, stripModelSuffix, advertiseModelId } from './context-usage.mjs';
+import { normalizeModelMeta, stripModelSuffix } from './context-usage.mjs';
 import { catalogIds, catalogMeta, configureCatalog } from './models-catalog.mjs';
 
 configureCatalog(config.modelsCatalogFile);
@@ -136,12 +136,12 @@ function advertisedIds() {
 // 带能力字段的列表：非标准字段为附加字段，旧客户端忽略即可。
 export function listWithMeta() {
   ensureLoaded();
-  return advertisedIds().map((id) => {
+  return advertisedIds().flatMap((id) => {
     const catalog = catalogMeta(id, config.modelsProvider);
     const live = metaFor(id); // config / upstream 嗅探值优先于静态目录
     const meta = { ...catalog, ...live };
-    return {
-      id: advertiseModelId(id, config.model1mSuffix && meta.context_window >= 1_000_000),
+    const build = (advertise) => ({
+      id: advertise ? `${stripModelSuffix(id)}[1m]` : id,
       object: 'model',
       owned_by: 'cnb',
       ...(meta.name ? { name: meta.name } : {}),
@@ -151,7 +151,12 @@ export function listWithMeta() {
       ...(meta.input_modalities?.length ? { input_modalities: meta.input_modalities } : {}),
       ...(meta.source ? { meta_source: meta.source } : {}),
       ...(meta.note ? { note: meta.note } : {}),
-    };
+    });
+    // magpie 默认同时保留普通 id 与 [1m] 别名：后者让 Claude Code 识别 1M 窗口，
+    // 前者继续服务不认识后缀的客户端。出站统一剥掉后缀（见 proxy.mjs）。
+    const out = [build(false)];
+    if (config.model1mSuffix && meta.context_window >= 1_000_000) out.push(build(true));
+    return out;
   });
 }
 
